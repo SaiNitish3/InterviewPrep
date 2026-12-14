@@ -1,0 +1,439 @@
+topic: Databricks
+questions:
+  # ---------- BEGINNER ----------
+  - id: dbx-001
+    level: beginner
+    question: "What is Databricks, and what are the control plane and data plane?"
+    answer: |
+      Databricks is a unified data and AI platform built on Apache Spark, Delta Lake and cloud object storage.
+      It runs notebooks, jobs, SQL analytics and ML on one lakehouse.
+      The control plane lives in Databricks' own cloud account (web app, notebooks, job scheduler, cluster manager).
+      The data plane is where data is processed: with classic compute, clusters run in your cloud subscription and
+      read your storage; with serverless compute, they run in Databricks' account.
+      Your data stays in your own storage (for example ADLS Gen2).
+    tags: [architecture, fundamentals]
+
+  - id: dbx-002
+    level: beginner
+    question: "All-purpose clusters vs job clusters: what is the difference and which do you use for production?"
+    answer: |
+      All-purpose clusters are for interactive work (notebooks, exploration), can be shared, stay up until
+      terminated, and cost more per DBU. Job clusters are created for one automated run, terminate when it ends,
+      and cost less. Use job clusters (or serverless jobs) for production, and set auto-termination on
+      all-purpose clusters so idle ones shut down.
+    code: |
+      # Cluster settings that matter for cost (shown as a Python dict for illustration)
+      cluster = {
+          "autotermination_minutes": 30,                  # all-purpose: stop when idle
+          "autoscale": {"min_workers": 2, "max_workers": 8},
+      }
+    tags: [clusters, cost]
+
+  - id: dbx-003
+    level: beginner
+    question: "What are magic commands in Databricks notebooks?"
+    answer: |
+      A magic command at the top of a cell changes its language or behaviour:
+      %python, %sql, %scala, %r, %md (markdown), %sh (shell on the driver), %run (include another notebook),
+      %pip (notebook-scoped libraries). This lets one notebook mix languages, for example Python for ingestion
+      and SQL for reporting. display() renders rich tables and charts, whereas show() prints plain text.
+    code: |
+      # Typical cells in one notebook (magics are written at the top of a cell):
+      #   %sql      SELECT COUNT(*) FROM main.silver.orders
+      #   %pip      install openpyxl==3.1.5
+      #   %run      ./helpers/common_functions
+      df = spark.table("main.silver.orders")
+      display(df.limit(10))
+    tags: [notebooks, fundamentals]
+
+  - id: dbx-004
+    level: beginner
+    question: "What is dbutils and what are its most-used modules?"
+    answer: |
+      dbutils is a utility library available in notebooks and jobs: dbutils.fs (file operations),
+      dbutils.secrets (read secrets), dbutils.widgets (notebook parameters), dbutils.notebook
+      (run other notebooks or return a value), and dbutils.jobs.taskValues (share values between job tasks).
+    code: |
+      dbutils.fs.ls("abfss://raw@mystorage.dfs.core.windows.net/")
+
+      dbutils.widgets.text("run_date", "2026-12-13")
+      run_date = dbutils.widgets.get("run_date")
+
+      password = dbutils.secrets.get(scope="kv-scope", key="sql-password")   # shown as [REDACTED] in output
+
+      result = dbutils.notebook.run("child_notebook", 600, {"run_date": run_date})
+      dbutils.notebook.exit("OK")
+    tags: [dbutils, fundamentals]
+
+  - id: dbx-005
+    level: beginner
+    question: "DBFS, Unity Catalog volumes and direct cloud paths: what should you use today?"
+    answer: |
+      DBFS is a file system abstraction over workspace storage. The DBFS root and mounts are legacy and are not
+      recommended for production data, and mounts do not work well with Unity Catalog.
+      Use Unity Catalog volumes for files (paths like /Volumes/catalog/schema/volume/...) and external locations
+      or direct abfss:// paths for cloud storage, so access is governed centrally.
+    code: |
+      spark.read.csv("/Volumes/main/raw/landing/orders/", header=True)                    # volume (recommended)
+      spark.read.parquet("abfss://raw@mystorage.dfs.core.windows.net/orders/")            # governed by an external location
+      dbutils.fs.ls("dbfs:/")                                                              # legacy
+    tags: [storage, unity-catalog]
+
+  - id: dbx-006
+    level: beginner
+    question: "How do you read from ADLS Gen2 in Databricks using a service principal (without Unity Catalog)?"
+    answer: |
+      Set OAuth configs for the storage account using the service principal's client id, secret and tenant,
+      reading the secret from a secret scope. The service principal needs a role such as Storage Blob Data
+      Contributor on the storage account. With Unity Catalog, prefer a storage credential and external
+      location instead of putting credentials in notebooks.
+    code: |
+      storage = "mystorage"
+      tenant_id = dbutils.secrets.get("kv-scope", "tenant-id")
+      suffix = f"{storage}.dfs.core.windows.net"
+
+      spark.conf.set(f"fs.azure.account.auth.type.{suffix}", "OAuth")
+      spark.conf.set(f"fs.azure.account.oauth.provider.type.{suffix}",
+                     "org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider")
+      spark.conf.set(f"fs.azure.account.oauth2.client.id.{suffix}", dbutils.secrets.get("kv-scope", "sp-client-id"))
+      spark.conf.set(f"fs.azure.account.oauth2.client.secret.{suffix}", dbutils.secrets.get("kv-scope", "sp-client-secret"))
+      spark.conf.set(f"fs.azure.account.oauth2.client.endpoint.{suffix}",
+                     f"https://login.microsoftonline.com/{tenant_id}/oauth2/token")
+
+      df = spark.read.parquet(f"abfss://raw@{suffix}/orders/")
+    tags: [adls, security, service-principal]
+
+  - id: dbx-007
+    level: beginner
+    question: "How do secret scopes work? Databricks-backed vs Azure Key Vault-backed."
+    answer: |
+      A secret scope stores secrets that notebooks read with dbutils.secrets.get. A Databricks-backed scope stores
+      them inside Databricks, while a Key Vault-backed scope reads from an Azure Key Vault, so secrets are managed
+      in one place and rotation in Key Vault is picked up automatically. Secret values are redacted if printed in
+      notebook output. Never hard-code passwords or tokens in notebooks.
+    code: |
+      # Databricks CLI (run in a terminal):
+      #   databricks secrets create-scope kv-scope
+      #   databricks secrets put-secret kv-scope sql-password
+
+      print(dbutils.secrets.listScopes())
+      pwd = dbutils.secrets.get("kv-scope", "sql-password")
+      jdbc_url = "jdbc:sqlserver://myserver.database.windows.net:1433;database=sales"
+      df = (spark.read.format("jdbc").option("url", jdbc_url)
+                 .option("dbtable", "dbo.orders").option("user", "etl_user").option("password", pwd).load())
+    tags: [secrets, security]
+
+  - id: dbx-008
+    level: beginner
+    question: "How do you create a Delta table in Databricks?"
+    answer: |
+      On Databricks, Delta is the default table format. You can create tables with SQL, or save a DataFrame with
+      saveAsTable. Use the three-level name catalog.schema.table when Unity Catalog is enabled.
+    code: |
+      spark.sql("""
+        CREATE TABLE IF NOT EXISTS main.sales.orders (
+          order_id BIGINT, customer_id BIGINT, amount DOUBLE, order_date DATE
+        ) USING DELTA
+      """)
+
+      df.write.format("delta").mode("append").saveAsTable("main.sales.orders")
+      spark.table("main.sales.orders").printSchema()
+    tags: [delta, tables]
+
+  - id: dbx-009
+    level: beginner
+    question: "Managed vs external tables. What happens on DROP TABLE?"
+    answer: |
+      A managed table's data is stored and lifecycle-managed by Databricks (in the metastore, catalog or schema
+      managed location). Dropping it removes the data too (Unity Catalog keeps dropped managed tables recoverable
+      with UNDROP for a limited period). An external table points to a LOCATION you own. Dropping it removes only
+      the metadata and the files remain. Use external tables when other systems also read or write the files.
+    code: |
+      spark.sql("CREATE TABLE main.sales.orders_m (id INT)")                         # managed
+      spark.sql("""
+        CREATE TABLE main.sales.orders_e (id INT) USING DELTA
+        LOCATION 'abfss://curated@mystorage.dfs.core.windows.net/orders/'
+      """)                                                                           # external
+    tags: [tables, unity-catalog]
+
+  - id: dbx-010
+    level: beginner
+    question: "How do you parameterise a notebook so Jobs or ADF can pass values?"
+    answer: |
+      Define widgets at the top of the notebook and read them with dbutils.widgets.get. Jobs and ADF pass values as
+      parameters, which land in widgets with the same name. Always give widgets a default so the notebook also runs
+      interactively. Widget values are strings, so cast them.
+    code: |
+      dbutils.widgets.text("run_date", "2026-12-13")
+      dbutils.widgets.dropdown("env", "dev", ["dev", "test", "prod"])
+
+      run_date = dbutils.widgets.get("run_date")
+      env = dbutils.widgets.get("env")
+
+      df = spark.table(f"{env}.sales.orders").filter(f"order_date = '{run_date}'")
+    tags: [parameters, workflows]
+
+  - id: dbx-011
+    level: beginner
+    question: "%run vs dbutils.notebook.run: what is the difference?"
+    answer: |
+      %run includes another notebook in the current session, so its functions and variables become available.
+      It must be in a cell of its own and cannot return a value. dbutils.notebook.run starts the child notebook as
+      a separate run with its own context, accepts parameters and a timeout, and returns a string passed to
+      dbutils.notebook.exit. It can be run in parallel using threads.
+    code: |
+      from concurrent.futures import ThreadPoolExecutor
+
+      tables = ["orders", "customers", "products"]
+
+      def load(t):
+          return dbutils.notebook.run("load_table", 1800, {"table": t})
+
+      with ThreadPoolExecutor(max_workers=3) as pool:
+          results = list(pool.map(load, tables))
+      print(results)
+    tags: [notebooks, orchestration]
+
+  - id: dbx-012
+    level: beginner
+    question: "SQL warehouse vs cluster: what is the difference?"
+    answer: |
+      A SQL warehouse is compute tuned for SQL and BI workloads (Photon, serverless option, T-shirt sizes,
+      auto-stop, scaling for concurrent queries) and supports only SQL. A cluster is general-purpose compute for
+      Python, Scala, R, streaming and ML. Analysts and BI tools (such as Power BI) use SQL warehouses, and data
+      engineers use clusters or jobs compute.
+    tags: [sql-warehouse, compute]
+
+  # ---------- INTERMEDIATE ----------
+  - id: dbx-013
+    level: intermediate
+    question: "Explain Unity Catalog: the object hierarchy and why it matters."
+    answer: |
+      Unity Catalog is the central governance layer. A metastore (one per region) contains catalogs, which contain
+      schemas, which contain tables, views, volumes and functions, addressed as catalog.schema.table.
+      It gives one place for access control (down to column and row level), auditing, lineage and data discovery
+      across all workspaces attached to the metastore.
+    code: |
+      spark.sql("CREATE CATALOG IF NOT EXISTS prod")
+      spark.sql("CREATE SCHEMA IF NOT EXISTS prod.sales")
+      spark.sql("CREATE TABLE IF NOT EXISTS prod.sales.orders (order_id BIGINT, amount DOUBLE)")
+      spark.sql("SELECT * FROM prod.sales.orders").show()
+    tags: [unity-catalog, governance]
+
+  - id: dbx-014
+    level: intermediate
+    question: "How do you grant access in Unity Catalog? Which privileges are needed to query a table?"
+    answer: |
+      To query a table a principal needs USE CATALOG on the catalog, USE SCHEMA on the schema and SELECT on the
+      table. Privileges inherit downward, so granting SELECT on a schema covers all current and future tables in it.
+      Grant to groups rather than individual users.
+    code: |
+      GRANT USE CATALOG ON CATALOG prod TO `data_analysts`;
+      GRANT USE SCHEMA  ON SCHEMA  prod.sales TO `data_analysts`;
+      GRANT SELECT      ON TABLE   prod.sales.orders TO `data_analysts`;
+
+      GRANT SELECT ON SCHEMA prod.sales TO `data_analysts`;      -- inherited by all tables in the schema
+      SHOW GRANTS ON TABLE prod.sales.orders;
+    lang: sql
+    tags: [unity-catalog, security]
+
+  - id: dbx-015
+    level: intermediate
+    question: "Storage credentials and external locations in Unity Catalog on Azure."
+    answer: |
+      A storage credential wraps access to cloud storage (on Azure, usually a managed identity through an
+      Azure Databricks access connector). An external location combines a storage path with a credential, and you
+      grant READ FILES, WRITE FILES or table creation on it. This replaces mounts and per-notebook credentials,
+      and all access is audited.
+    code: |
+      CREATE EXTERNAL LOCATION raw_landing
+        URL 'abfss://raw@mystorage.dfs.core.windows.net/'
+        WITH (STORAGE CREDENTIAL my_access_connector_cred);
+
+      GRANT READ FILES ON EXTERNAL LOCATION raw_landing TO `data_engineers`;
+
+      CREATE TABLE prod.raw.events USING DELTA
+        LOCATION 'abfss://raw@mystorage.dfs.core.windows.net/events/';
+    lang: sql
+    tags: [unity-catalog, storage, security]
+
+  - id: dbx-016
+    level: intermediate
+    question: "What is Auto Loader and why use it instead of a plain file stream?"
+    answer: |
+      Auto Loader (the cloudFiles source) incrementally ingests new files from cloud storage. It tracks processed
+      files in the checkpoint, so each file is processed once, scales to millions of files without relisting
+      everything, and supports schema inference and evolution. Combined with trigger(availableNow=True) it
+      works as cheap incremental batch ingestion.
+    code: |
+      df = (spark.readStream.format("cloudFiles")
+                 .option("cloudFiles.format", "json")
+                 .option("cloudFiles.schemaLocation", "/Volumes/main/raw/chk/orders_schema")
+                 .load("/Volumes/main/raw/landing/orders/"))
+
+      (df.writeStream
+         .option("checkpointLocation", "/Volumes/main/raw/chk/orders")
+         .trigger(availableNow=True)
+         .toTable("main.bronze.orders"))
+    tags: [auto-loader, ingestion, streaming]
+
+  - id: dbx-017
+    level: intermediate
+    question: "How does Auto Loader handle schema inference, evolution and bad data?"
+    answer: |
+      The inferred schema is stored in cloudFiles.schemaLocation. cloudFiles.schemaEvolutionMode controls new
+      columns: addNewColumns (the stream stops once with an error, then restarts with the new schema),
+      rescue (new data goes to the _rescued_data column), failOnNewColumns, or none.
+      Data that does not match the schema also lands in _rescued_data, so nothing is silently lost.
+      Use schemaHints to fix specific column types.
+    code: |
+      df = (spark.readStream.format("cloudFiles")
+                 .option("cloudFiles.format", "csv")
+                 .option("header", "true")
+                 .option("cloudFiles.schemaLocation", "/Volumes/main/raw/chk/events_schema")
+                 .option("cloudFiles.schemaEvolutionMode", "addNewColumns")
+                 .option("cloudFiles.schemaHints", "amount DOUBLE, event_ts TIMESTAMP")
+                 .load("/Volumes/main/raw/landing/events/"))
+      # Mismatched values appear in the _rescued_data column for later inspection
+    tags: [auto-loader, schema-evolution]
+
+  - id: dbx-018
+    level: intermediate
+    question: "Auto Loader file discovery: directory listing vs file notification."
+    answer: |
+      Directory listing (the default) lists the input path, and uses incremental listing for lexically ordered
+      paths, so it needs no extra setup. File notification mode uses cloud events (on Azure, Event Grid and a
+      storage queue) to learn about new files, which scales better for very large or deeply nested directories
+      but needs permissions to create those resources. Newer runtimes can also use file events managed through
+      Unity Catalog external locations.
+    code: |
+      df = (spark.readStream.format("cloudFiles")
+                 .option("cloudFiles.format", "parquet")
+                 .option("cloudFiles.useNotifications", "true")      # file notification mode
+                 .option("cloudFiles.schemaLocation", "/Volumes/main/raw/chk/big_schema")
+                 .load("abfss://raw@mystorage.dfs.core.windows.net/big_feed/"))
+    tags: [auto-loader, ingestion]
+
+  - id: dbx-019
+    level: intermediate
+    question: "COPY INTO vs Auto Loader: which do you choose?"
+    answer: |
+      COPY INTO is a SQL command that idempotently loads new files into a Delta table: re-running it skips files
+      already loaded. It suits moderate file counts (thousands) and simple scheduled loads.
+      Auto Loader is better for very large numbers of files, continuous or frequent ingestion, and schema evolution.
+    code: |
+      COPY INTO main.bronze.orders
+      FROM '/Volumes/main/raw/landing/orders/'
+      FILEFORMAT = CSV
+      FORMAT_OPTIONS ('header' = 'true', 'inferSchema' = 'true')
+      COPY_OPTIONS ('mergeSchema' = 'true');
+    lang: sql
+    tags: [ingestion, copy-into]
+
+  - id: dbx-020
+    level: intermediate
+    question: "Databricks Workflows: tasks, dependencies, parameters, retries, repair runs and passing values between tasks."
+    answer: |
+      A job contains tasks (notebook, Python, SQL, pipeline, dbt, JAR) with dependencies forming a DAG.
+      You can set retries, timeouts, run-if conditions, If/else and For-each tasks, and job parameters.
+      A repair run re-runs only the failed tasks and their dependents instead of the whole job.
+      Tasks share small values with task values.
+    code: |
+      # Task "extract"
+      dbutils.jobs.taskValues.set(key="row_count", value=12345)
+
+      # Downstream task "validate"
+      n = dbutils.jobs.taskValues.get(taskKey="extract", key="row_count", default=0, debugValue=0)
+      if n == 0:
+          raise Exception("No rows extracted")
+    tags: [workflows, orchestration]
+
+  - id: dbx-021
+    level: intermediate
+    question: "How do you reduce Databricks compute cost?"
+    answer: |
+      Use job clusters or serverless for scheduled work, set auto-termination on interactive clusters,
+      use autoscaling with sensible minimums, use spot instances with on-demand fallback for fault-tolerant jobs,
+      use instance pools to cut startup time, and enforce limits with cluster policies.
+      Also reduce the work itself: Photon, partition pruning, compaction, and avoiding repeated recomputation.
+    code: |
+      {
+        "new_cluster": {
+          "spark_version": "15.4.x-scala2.12",
+          "node_type_id": "Standard_DS3_v2",
+          "autoscale": {"min_workers": 2, "max_workers": 8},
+          "azure_attributes": {"availability": "SPOT_WITH_FALLBACK_AZURE", "first_on_demand": 1}
+        }
+      }
+    lang: json
+    tags: [cost, clusters]
+
+  - id: dbx-022
+    level: intermediate
+    question: "Cluster access modes and Unity Catalog compatibility."
+    answer: |
+      Dedicated (formerly single user) assigns a cluster to one user or group. Standard (formerly shared) lets
+      several users share a cluster with user isolation and works with Unity Catalog, although some features
+      are restricted. The legacy no-isolation shared mode is not compatible with Unity Catalog.
+      Supported languages and libraries differ per mode and runtime version, so check the documentation
+      for your runtime.
+    tags: [clusters, unity-catalog, security]
+
+  - id: dbx-023
+    level: intermediate
+    question: "What are Delta Live Tables (declarative pipelines) and data quality expectations?"
+    answer: |
+      You declare tables and their transformations, and the pipeline engine manages dependencies, orchestration,
+      retries, incremental processing and monitoring. (The product has been renamed and extended over time under
+      the Lakeflow name, but the concepts are the same.) Expectations are data quality rules:
+      expect keeps rows and records violations, expect_or_drop removes bad rows, and expect_or_fail stops the update.
+    code: |
+      import dlt
+      from pyspark.sql import functions as F
+
+      @dlt.table(comment="Raw orders")
+      def bronze_orders():
+          return (spark.readStream.format("cloudFiles")
+                       .option("cloudFiles.format", "json")
+                       .load("/Volumes/main/raw/landing/orders/"))
+
+      @dlt.table
+      @dlt.expect("has_customer", "customer_id IS NOT NULL")
+      @dlt.expect_or_drop("valid_amount", "amount > 0")
+      def silver_orders():
+          return dlt.read_stream("bronze_orders").withColumn("order_date", F.to_date("order_ts"))
+    tags: [dlt, data-quality, pipelines]
+
+  - id: dbx-024
+    level: intermediate
+    question: "Streaming table vs materialized view vs view."
+    answer: |
+      A view stores only a query and runs it every time. A materialized view stores the result of a query
+      and refreshes it (incrementally when possible), which suits aggregations and joins.
+      A streaming table processes append-only sources incrementally, which suits ingestion and
+      low-latency transformations.
+    code: |
+      CREATE OR REFRESH STREAMING TABLE bronze_orders AS
+      SELECT * FROM STREAM read_files('/Volumes/main/raw/landing/orders/', format => 'json');
+
+      CREATE MATERIALIZED VIEW daily_sales AS
+      SELECT order_date, SUM(amount) AS revenue FROM silver_orders GROUP BY order_date;
+    lang: sql
+    tags: [dlt, sql, pipelines]
+
+  - id: dbx-025
+    level: intermediate
+    question: "How do you do version control and CI/CD with Databricks?"
+    answer: |
+      Use Git folders (Repos) to connect notebooks and code to GitHub, Azure DevOps or similar. A typical flow is:
+      develop on a feature branch, open a pull request, run tests in CI, merge to main, then deploy to dev, test and
+      prod workspaces with Databricks Asset Bundles (or Terraform and the REST API).
+      Keep environment differences in bundle targets, not in code.
+    code: |
+      # Typical CI/CD commands (terminal):
+      #   databricks bundle validate
+      #   databricks bundle deploy -t dev
+      #   databricks bundle run -t dev daily_orders
+      #   databricks bundle deploy -t prod
+    lang: bash
+    tags: [ci-cd, git, bundles]

@@ -1,0 +1,418 @@
+topic: Azure Data Factory
+questions:
+  # ---------- INTERMEDIATE (continued) ----------
+  - id: adf-026
+    level: intermediate
+    question: "Walk through copying an on-premises SQL Server table to ADLS Gen2 as Parquet."
+    answer: |
+      1) Install the self-hosted integration runtime on a machine that can reach the SQL Server, and register it with the
+      key from ADF (outbound HTTPS only). 2) Create linked services for SQL Server (using that IR, secret in Key Vault)
+      and ADLS Gen2 (managed identity with Storage Blob Data Contributor). 3) Create a SQL dataset and a Parquet dataset.
+      4) Add a Copy activity, tune partitioning and DIUs, and 5) trigger and monitor. Typical failures: firewall or proxy
+      blocking the IR, an IR node offline, wrong credentials, and missing storage permissions.
+    tags: [hybrid, self-hosted-ir, scenario]
+
+  - id: adf-027
+    level: intermediate
+    question: "How is security handled in ADF?"
+    answer: |
+      Identity: Microsoft Entra ID with Azure RBAC (for example Data Factory Contributor), and a system-assigned or
+      user-assigned managed identity for the factory to reach storage, Key Vault and other services without passwords.
+      Secrets: keep passwords and keys in Azure Key Vault, referenced from linked services.
+      Network: managed virtual network, managed private endpoints, private link, and firewalls with the self-hosted IR for
+      private sources. Data: encryption in transit and at rest, optional customer-managed keys, and secure input and
+      output on activities so secrets do not appear in logs.
+    tags: [security, key-vault, managed-identity]
+
+  - id: adf-028
+    level: intermediate
+    question: "How do you reference an Azure Key Vault secret in a linked service?"
+    answer: |
+      Create a linked service to the Key Vault, grant the factory's managed identity permission to read secrets
+      (the Key Vault Secrets User role or an access policy with Get), then reference the secret by name in the
+      password field of other linked services.
+    code: |
+      {
+        "name": "ls_sqlserver",
+        "properties": {
+          "type": "SqlServer",
+          "typeProperties": {
+            "connectionString": "Data Source=myserver;Initial Catalog=sales;User ID=etl_user;",
+            "password": {
+              "type": "AzureKeyVaultSecret",
+              "store": {"referenceName": "ls_keyvault", "type": "LinkedServiceReference"},
+              "secretName": "sql-password"
+            }
+          },
+          "connectVia": {"referenceName": "shir-onprem", "type": "IntegrationRuntimeReference"}
+        }
+      }
+    lang: json
+    tags: [key-vault, linked-service, security]
+
+  - id: adf-029
+    level: intermediate
+    question: "How do you call REST APIs from ADF? Web activity vs Copy activity with the REST connector."
+    answer: |
+      The Web activity makes a single HTTP call (trigger a Logic App, call a Function, start a job, send a notification)
+      and exposes the response to later activities. For pulling datasets from paginated APIs, use the Copy activity with
+      the REST connector, which handles pagination rules and writes straight to a sink.
+      Authenticate with managed identity, a service principal or secrets from Key Vault.
+    code: |
+      {
+        "name": "NotifyTeams",
+        "type": "WebActivity",
+        "typeProperties": {
+          "url": "https://example.com/api/notify",
+          "method": "POST",
+          "headers": {"Content-Type": "application/json"},
+          "body": {"pipeline": "@{pipeline().Pipeline}", "runId": "@{pipeline().RunId}", "status": "failed"}
+        }
+      }
+    lang: json
+    tags: [web-activity, rest, integration]
+
+  - id: adf-030
+    level: intermediate
+    question: "How do you run a Databricks notebook from ADF, pass parameters and read the result?"
+    answer: |
+      Use the Databricks Notebook activity with a Databricks linked service. For production, prefer a job cluster created
+      per run (or serverless) over a shared interactive cluster, and authenticate with a managed identity or a token
+      stored in Key Vault. Base parameters become notebook widgets, and the notebook returns a string with
+      dbutils.notebook.exit, which you read from the activity output (runOutput).
+    code: |
+      {
+        "name": "RunSilverNotebook",
+        "type": "DatabricksNotebook",
+        "linkedServiceName": {"referenceName": "ls_databricks", "type": "LinkedServiceReference"},
+        "typeProperties": {
+          "notebookPath": "/Repos/prod/etl/silver_orders",
+          "baseParameters": {"run_date": "@{formatDateTime(utcnow(),'yyyy-MM-dd')}"}
+        },
+        "policy": {"timeout": "0.02:00:00", "retry": 1, "retryIntervalInSeconds": 120}
+      }
+
+      // Notebook side:   dbutils.widgets.get("run_date") ... dbutils.notebook.exit('{"rows": 1200}')
+      // Pipeline side:   @json(activity('RunSilverNotebook').output.runOutput).rows
+    lang: text
+    tags: [databricks, integration, orchestration]
+
+  - id: adf-031
+    level: intermediate
+    question: "Lookup vs Get Metadata vs Script vs Stored Procedure vs Filter: when do you use each?"
+    answer: |
+      Lookup reads rows (config or small result sets) into the pipeline. Get Metadata reads properties of files, folders or
+      tables (exists, size, lastModified, childItems). Script and Stored Procedure run SQL (DML, DDL, logging, merges).
+      Filter reduces an array, for example the list of files returned by Get Metadata, before a ForEach.
+      Validation waits for a file. Fail raises a custom error.
+    code: |
+      Get Metadata (folder) field list: childItems
+
+      Filter activity
+        Items:      @activity('GetFiles').output.childItems
+        Condition:  @and(equals(item().type, 'File'), endswith(item().name, '.csv'))
+
+      ForEach items: @activity('FilterCsv').output.value
+    lang: text
+    tags: [activities, patterns]
+
+  - id: adf-032
+    level: intermediate
+    question: "How do you design modular pipelines with the Execute Pipeline activity?"
+    answer: |
+      Build a parent pipeline that orchestrates and child pipelines that each do one job (ingest, transform, load, log).
+      Pass parameters in, wait for completion, and keep nesting shallow for readable monitoring. A ForEach that
+      needs complex per-item logic should call a child pipeline. Use consistent parameter names such as RunDate
+      and Environment.
+    code: |
+      Parent pipeline
+        1. Lookup config
+        2. ForEach table (parallel)
+              Execute Pipeline: pl_ingest_table
+                  parameters: SourceSchema, TableName, SinkFolder, RunDate
+        3. Execute Pipeline: pl_run_databricks_transform
+        4. Stored procedure: log success
+    lang: text
+    tags: [design, modularity]
+
+  # ---------- ADVANCED ----------
+  - id: adf-033
+    level: advanced
+    question: "Explain CI/CD for ADF."
+    answer: |
+      Connect the factory to Git (Azure DevOps or GitHub). Developers work in feature branches and merge to the collaboration
+      branch (main) by pull request. Publishing generates ARM templates (ARMTemplateForFactory.json and a parameters file)
+      in the publish branch, or you can build them in CI with the ADF utilities npm package. A release pipeline deploys the
+      template to test and prod with environment parameter overrides (linked service connections, Key Vault URLs,
+      global parameters). A pre- and post-deployment script stops triggers before deployment and restarts them after,
+      and removes deleted objects.
+    code: |
+      - task: AzureResourceManagerTemplateDeployment@3
+        inputs:
+          deploymentScope: 'Resource Group'
+          azureResourceManagerConnection: 'sc-prod'
+          subscriptionId: '$(subscriptionId)'
+          action: 'Create Or Update Resource Group'
+          resourceGroupName: 'rg-data-prod'
+          location: 'Central India'
+          templateLocation: 'Linked artifact'
+          csmFile: '$(Pipeline.Workspace)/adf/ARMTemplateForFactory.json'
+          csmParametersFile: '$(Pipeline.Workspace)/adf/ARMTemplateParametersForFactory.json'
+          overrideParameters: '-factoryName adf-prod -ls_keyvault_properties_typeProperties_baseUrl https://kv-prod.vault.azure.net/'
+          deploymentMode: 'Incremental'
+    lang: yaml
+    tags: [ci-cd, git, devops]
+
+  - id: adf-034
+    level: advanced
+    question: "Why use Git integration instead of authoring directly in live mode?"
+    answer: |
+      Git gives version history, code review, branching and rollback, and lets several developers work in parallel
+      without overwriting each other. Live mode edits are immediate and untracked, and a draft can be published by mistake.
+      With Git you save to a feature branch, test with debug runs, open a pull request, merge to the collaboration branch,
+      then publish from it. Only the collaboration branch can be published.
+    tags: [git, development, best-practices]
+
+  - id: adf-035
+    level: advanced
+    question: "How do you efficiently load many small files, or a very large file, with the Copy activity?"
+    answer: |
+      Many small files: use wildcard paths and let Copy parallelise across files, use the merge-files copy behaviour
+      or compact upstream, and prefer a larger DIU count. Binary copy is fastest when no transformation is needed.
+      One very large file: split it at source if possible, use a format that supports parallel reads (Parquet,
+      partitioned tables), and for databases partition the read by key ranges.
+      Land raw data first and do transformations in Spark.
+    tags: [copy-activity, performance, files]
+
+  - id: adf-036
+    level: advanced
+    question: "How do you load only new or changed files?"
+    answer: |
+      Options: filter by last modified time in the Copy source (modifiedDatetimeStart and modifiedDatetimeEnd) using a stored
+      watermark, organise landing folders by date and process only today's folder, move processed files to an archive folder,
+      or use Get Metadata with a Filter on lastModified. Boundary handling matters: use the previous run's end as the next
+      start and keep the window half-open, otherwise files are missed or loaded twice.
+    code: |
+      "source": {
+        "type": "DelimitedTextSource",
+        "storeSettings": {
+          "type": "AzureBlobFSReadSettings",
+          "recursive": true,
+          "wildcardFolderPath": "landing/orders",
+          "wildcardFileName": "*.csv",
+          "modifiedDatetimeStart": "@{pipeline().parameters.WindowStart}",
+          "modifiedDatetimeEnd": "@{pipeline().parameters.WindowEnd}"
+        }
+      }
+    lang: json
+    tags: [incremental-load, files]
+
+  - id: adf-037
+    level: advanced
+    question: "Watermark vs Change Data Capture for incremental loads in ADF."
+    answer: |
+      A watermark needs a reliable increasing column (modified date or identity) and cannot see hard deletes.
+      Change data capture reads the database's change feed (SQL Server CDC or change tracking, or ADF's native CDC
+      resource for supported sources), which captures inserts, updates and deletes with low impact on the source.
+      Choose CDC when you must propagate deletes or the source lacks a trustworthy modified column,
+      and a watermark when it is simple and sufficient.
+    tags: [cdc, incremental-load, design]
+
+  - id: adf-038
+    level: advanced
+    question: "How do you tune mapping data flow performance?"
+    answer: |
+      Pick the right compute type and core count, and use a time-to-live so consecutive data flows reuse a warm cluster.
+      Check the optimise tab and partitioning (use current partitioning unless you have a skew reason),
+      broadcast small join sides, filter and select columns early, avoid unnecessary sorts, and write to sinks with
+      sensible file counts. Use the data flow monitoring view to see time per transformation and partition skew.
+      If it keeps needing large clusters, move the logic to Databricks.
+    tags: [data-flow, performance]
+
+  - id: adf-039
+    level: advanced
+    question: "How is ADF billed, and how do you reduce cost?"
+    answer: |
+      Charges come from orchestration (activity and trigger runs), data movement (DIU-hours for Copy on the Azure IR
+      and activity hours on the self-hosted IR), and data flow cluster time (vCore-hours), plus the underlying compute you call.
+      Reduce cost by: copying with fewer, larger activities rather than thousands of tiny ones, setting sensible DIUs,
+      using TTL and right-sized clusters for data flows, turning off debug sessions, avoiding unnecessary
+      polling loops, scheduling less often where freshness allows, and using Databricks or SQL for heavy transformations.
+    tags: [cost, best-practices]
+
+  - id: adf-040
+    level: advanced
+    question: "Scenario: design incremental ingestion of 100 tables from an on-premises SQL Server into ADLS."
+    answer: |
+      Use a metadata-driven design: a control table with each table's key, incremental column and last watermark;
+      a Lookup for active tables; ForEach (parallel, limited batch count) calling a child pipeline per table; a dynamic
+      Copy through a self-hosted IR writing Parquet to a date-partitioned path; update each table's watermark only after its
+      copy succeeds; log counts and errors; and let tables fail independently without stopping the others.
+      Schedule full loads for tables without a reliable incremental column. Throttle parallelism to protect the source.
+    code: |
+      Copy source query (per table, from item()):
+      @concat('SELECT * FROM ', item().SourceSchema, '.', item().TableName,
+              ' WHERE ', item().IncrementalColumn, ' > ''', item().LastWatermark, '''')
+
+      Sink path:
+      @concat(item().SinkFolder, '/', formatDateTime(utcnow(), 'yyyy/MM/dd'))
+    lang: text
+    tags: [scenario, metadata-driven, design]
+
+  - id: adf-041
+    level: advanced
+    question: "Scenario: a critical pipeline failed at 3 AM. How do you respond and prevent a repeat?"
+    answer: |
+      Immediate: an alert (Azure Monitor, Teams or email) tells on-call; open the Monitor tab, find the failed activity and
+      read the error and input; fix the cause (credentials, source down, schema change, quota); rerun from the failed
+      activity if the pipeline is restartable, otherwise rerun the affected window.
+      Prevent: retries with backoff for transient errors, idempotent loads, validation checks before the load,
+      clear ownership and runbooks, alerts on duration as well as failure, and dependency checks on upstream data.
+    tags: [troubleshooting, scenario, reliability]
+
+  - id: adf-042
+    level: advanced
+    question: "How do you make an ADF load idempotent and safe to rerun?"
+    answer: |
+      A rerun must not create duplicates. Delete-then-insert the target slice (a pre-copy script on the sink), or upsert on a
+      key, or load to staging and MERGE. Parameterise runs by date or window, update the watermark and log success only
+      after the data is committed, and never depend on 'now' inside the logic (pass the run date in).
+    code: |
+      {
+        "sink": {
+          "type": "AzureSqlSink",
+          "preCopyScript": "DELETE FROM dbo.FactSales WHERE LoadDate = '@{pipeline().parameters.RunDate}'"
+        }
+      }
+    lang: json
+    tags: [idempotency, reliability, design]
+
+  - id: adf-043
+    level: advanced
+    question: "Scenario: reprocess the last 30 days of data. How do you do the backfill?"
+    answer: |
+      Option 1: a tumbling window trigger with a start date in the past, which creates one run per window up to
+      maxConcurrency. Option 2: a parent pipeline that generates a list of dates with range() and uses a ForEach (parallel
+      with a modest batch count) to call the normal daily pipeline once per date. Both work because the daily pipeline
+      is parameterised by date and idempotent.
+    code: |
+      Parent parameters: StartDate (string, e.g. 2026-11-14), Days (int, e.g. 30)
+
+      ForEach items:  @range(0, pipeline().parameters.Days)
+
+      Execute Pipeline parameter RunDate:
+      @formatDateTime(addDays(pipeline().parameters.StartDate, item()), 'yyyy-MM-dd')
+    lang: text
+    tags: [backfill, scenario]
+
+  - id: adf-044
+    level: advanced
+    question: "How do you connect ADF to private or firewalled resources?"
+    answer: |
+      Options: use a managed virtual network with managed private endpoints (the Azure IR in a managed VNet connects privately
+      to storage, SQL, Key Vault and so on), use a self-hosted IR placed inside your VNet or on-premises network, or add
+      private endpoints on the target services. For storage firewalls, grant access through the managed identity and
+      approved private endpoints, and consider trusted Microsoft services settings where appropriate.
+      Check outbound connectivity (ports, proxies) on self-hosted IR machines.
+    tags: [networking, private-link, security]
+
+  - id: adf-045
+    level: advanced
+    question: "Trigger a Databricks job from ADF with a Web activity and wait for it to finish."
+    answer: |
+      Call the jobs run-now REST API from a Web activity (managed identity auth against the Azure Databricks resource,
+      and the identity must be added to the workspace). Then poll the runs/get endpoint in an Until loop with a Wait activity
+      until the run's life cycle state is terminal, and fail the pipeline with a Fail activity if the result state is not SUCCESS.
+      The Notebook activity is simpler when you only need a notebook, while this pattern lets you run existing Workflows jobs.
+    code: |
+      {
+        "name": "RunDatabricksJob",
+        "type": "WebActivity",
+        "typeProperties": {
+          "url": "https://adb-1111111111111111.1.azuredatabricks.net/api/2.1/jobs/run-now",
+          "method": "POST",
+          "body": {"job_id": 123, "notebook_params": {"run_date": "@{pipeline().parameters.RunDate}"}},
+          "authentication": {"type": "MSI", "resource": "2ff814a6-3304-4ab8-85cb-cd0e6f879c1d"}
+        }
+      }
+    lang: json
+    tags: [databricks, integration, rest]
+
+  - id: adf-046
+    level: advanced
+    question: "How do you query ADF run history and failures with Log Analytics?"
+    answer: |
+      Enable diagnostic settings to send pipeline, activity and trigger run logs to a Log Analytics workspace (use the
+      resource-specific tables). Then write KQL queries for failures, durations and trends, and build Azure Monitor alerts
+      or workbooks from them.
+    code: |
+      ADFActivityRun
+      | where TimeGenerated > ago(1d) and Status == "Failed"
+      | project TimeGenerated, PipelineName, ActivityName, ErrorMessage
+      | order by TimeGenerated desc
+    lang: text
+    tags: [monitoring, log-analytics, kql]
+
+  - id: adf-047
+    level: advanced
+    question: "How do you test ADF pipelines?"
+    answer: |
+      Use debug runs with parameterised test inputs in a dev factory, keep small test datasets, and write validation
+      queries (row counts, null checks, reconciliation against the source) as part of or after the pipeline. In CI/CD, deploy to
+      a test factory, start runs through the CLI or REST API, wait for completion and assert the status and the data.
+      Keep business logic in testable code (SQL, notebooks) where possible, since pipelines themselves are mostly orchestration.
+    code: |
+      az datafactory pipeline create-run \
+        --factory-name adf-test --resource-group rg-data-test \
+        --name pl_load_orders --parameters '{"RunDate": "2026-12-14"}'
+
+      az datafactory pipeline-run show \
+        --factory-name adf-test --resource-group rg-data-test --run-id <run-id>
+    lang: bash
+    tags: [testing, ci-cd]
+
+  - id: adf-048
+    level: advanced
+    question: "Copy activity upsert vs staging table plus MERGE: which do you choose?"
+    answer: |
+      The Copy activity's upsert sink (with key columns) is simplest for straightforward key-based upserts.
+      Staging plus a MERGE or set-based SQL in a Stored Procedure gives full control: deduplication, deletes,
+      SCD logic, validation and auditing in one transaction. Use the staging approach for anything beyond a plain upsert
+      or for very large volumes.
+    code: |
+      MERGE dbo.Orders AS t
+      USING stg.Orders AS s ON t.OrderId = s.OrderId
+      WHEN MATCHED AND t.RowHash <> s.RowHash THEN
+        UPDATE SET t.Amount = s.Amount, t.Status = s.Status, t.RowHash = s.RowHash
+      WHEN NOT MATCHED BY TARGET THEN
+        INSERT (OrderId, Amount, Status, RowHash) VALUES (s.OrderId, s.Amount, s.Status, s.RowHash);
+    lang: sql
+    tags: [upsert, merge, design]
+
+  - id: adf-049
+    level: advanced
+    question: "How do you protect sensitive data (PII and secrets) in ADF pipelines?"
+    answer: |
+      Turn on secure input and secure output for activities that handle secrets so values are not written to run
+      logs. Store secrets in Key Vault, use managed identities instead of keys, restrict RBAC and use private networking.
+      For PII, mask or hash in transformation (derived column with a hash in a data flow, or masking in SQL or Databricks),
+      apply column-level security or dynamic data masking at the destination, and limit who can read monitoring inputs and outputs.
+    code: |
+      "policy": {"secureInput": true, "secureOutput": true}
+
+      -- Dynamic data masking in Azure SQL
+      ALTER TABLE dbo.Customer
+        ALTER COLUMN Email ADD MASKED WITH (FUNCTION = 'email()');
+    lang: text
+    tags: [security, pii, data-masking]
+
+  - id: adf-050
+    level: advanced
+    question: "How do you migrate existing SSIS packages to Azure?"
+    answer: |
+      Two paths. Lift and shift: provision an Azure-SSIS integration runtime, deploy the packages to the SSIS catalog
+      (SSISDB, hosted in Azure SQL Managed Instance or Azure SQL Database) or to file shares, and run them with the Execute SSIS
+      Package activity. Modernise: rebuild the logic as ADF pipelines and mapping data flows or in Databricks or SQL.
+      Start with an inventory and complexity assessment, move quick wins first, handle on-premises connectivity through a
+      self-hosted IR, and compare cost and effort before committing to a full rewrite.
+    tags: [migration, ssis, scenario]

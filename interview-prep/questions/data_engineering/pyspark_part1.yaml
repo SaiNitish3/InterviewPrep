@@ -1,0 +1,445 @@
+topic: PySpark
+questions:
+  # ---------- BEGINNER ----------
+  - id: spark-001
+    level: beginner
+    question: "Explain Spark architecture: driver, executors, cluster manager, job, stage and task."
+    answer: |
+      The driver runs your main program, builds the DAG of operations and schedules work.
+      Executors are JVM processes on worker nodes that run tasks and hold cached data.
+      The cluster manager (YARN, Kubernetes, standalone, Databricks) allocates resources.
+      Each action creates a job. A job is split into stages at shuffle boundaries.
+      Each stage runs one task per partition, and tasks run in parallel across executor cores.
+    code: |
+      df = spark.range(10_000_000)
+      print(df.rdd.getNumPartitions())          # number of tasks in the first stage
+      df.groupBy((F.col("id") % 10).alias("k")).count().show()   # groupBy needs a shuffle -> 2 stages
+    tags: [architecture, fundamentals]
+
+  - id: spark-002
+    level: beginner
+    question: "RDD vs DataFrame vs Dataset?"
+    answer: |
+      RDD: low-level distributed collection with no schema and no Catalyst optimisation.
+      DataFrame: rows with named, typed columns. Catalyst and Tungsten optimise it, so it is the default choice.
+      Dataset: typed API that exists only in Scala and Java. In PySpark you work with DataFrames.
+      Use RDDs only for unstructured data or custom low-level control.
+    code: |
+      rdd = spark.sparkContext.parallelize([(1, "a"), (2, "b")])
+      df = rdd.toDF(["id", "name"])      # RDD -> DataFrame
+      back = df.rdd                      # DataFrame -> RDD of Row objects
+    tags: [rdd, dataframe]
+
+  - id: spark-003
+    level: beginner
+    question: "What is lazy evaluation, and what are transformations vs actions?"
+    answer: |
+      Transformations (select, filter, join, groupBy) only build a plan and return immediately.
+      Actions (count, show, collect, write) trigger execution of the whole plan.
+      Laziness lets Spark optimise the full plan, for example by pushing filters down and pruning columns.
+      Every action recomputes the lineage unless the data is cached.
+    code: |
+      df2 = df.filter("amount > 100").select("customer")   # nothing runs
+      df2.explain()                                        # shows the plan, still no job
+      df2.count()                                          # action: job runs now
+    tags: [lazy-evaluation]
+
+  - id: spark-004
+    level: beginner
+    question: "How do you create a SparkSession and read a CSV with an explicit schema? Why avoid inferSchema?"
+    answer: |
+      inferSchema makes Spark scan the data an extra time and it can guess wrong (for example IDs as integers
+      or dates as strings). An explicit schema is faster, stable and safer in production.
+      You can pass a StructType or a DDL string.
+    code: |
+      from pyspark.sql import SparkSession
+      from pyspark.sql.types import StructType, StructField, IntegerType, StringType, DoubleType, DateType
+
+      spark = SparkSession.builder.appName("demo").getOrCreate()
+
+      schema = StructType([
+          StructField("order_id", IntegerType(), False),
+          StructField("customer", StringType(), True),
+          StructField("amount", DoubleType(), True),
+          StructField("order_date", DateType(), True),
+      ])
+      df = spark.read.option("header", True).schema(schema).csv("/data/orders.csv")
+
+      # DDL string alternative
+      df = spark.read.option("header", True).schema(
+          "order_id INT, customer STRING, amount DOUBLE, order_date DATE"
+      ).csv("/data/orders.csv")
+    tags: [read, schema]
+
+  - id: spark-005
+    level: beginner
+    question: "Show common DataFrame operations: select, filter, withColumn, rename, drop, orderBy."
+    answer: |
+      Use F.col and the operators & (and), | (or), ~ (not) with parentheses around each condition.
+      Python's and, or and not do not work on columns.
+    code: |
+      from pyspark.sql import functions as F
+
+      out = (df.select("order_id", "customer", "amount")
+               .filter((F.col("amount") > 100) & (F.col("customer").isNotNull()))
+               .withColumn("amount_with_tax", F.round(F.col("amount") * 1.18, 2))
+               .withColumnRenamed("customer", "customer_name")
+               .drop("order_id")
+               .orderBy(F.col("amount_with_tax").desc()))
+    tags: [dataframe-api]
+
+  - id: spark-006
+    level: beginner
+    question: "How do you handle null values in PySpark?"
+    answer: |
+      Use isNull / isNotNull (never == None), fillna, dropna and coalesce.
+      Comparisons with null return null, so use eqNullSafe when nulls should compare equal.
+    code: |
+      df.filter(F.col("email").isNull())
+      df.fillna({"amount": 0, "city": "unknown"})
+      df.dropna(subset=["customer_id"])                      # drop rows where key is null
+      df.withColumn("contact", F.coalesce("phone", "email", F.lit("n/a")))
+      df.filter(F.col("a").eqNullSafe(F.col("b")))           # null == null is treated as true
+    tags: [null, dataframe-api]
+
+  - id: spark-007
+    level: beginner
+    question: "How do you do aggregations with groupBy and agg?"
+    answer: |
+      Use agg with several functions and give every result an alias so the column names are clean.
+    code: |
+      summary = (df.groupBy("region")
+                   .agg(F.count("*").alias("orders"),
+                        F.sum("amount").alias("revenue"),
+                        F.avg("amount").alias("avg_order"),
+                        F.countDistinct("customer").alias("customers")))
+      summary.orderBy(F.desc("revenue")).show()
+    tags: [aggregation]
+
+  - id: spark-008
+    level: beginner
+    question: "List the join types in PySpark, including semi and anti joins."
+    answer: |
+      inner, left, right, outer (full), cross, left_semi and left_anti.
+      left_semi keeps left rows that have a match and returns only left columns (like EXISTS).
+      left_anti keeps left rows that have no match (like NOT EXISTS).
+      Joining on a column name (string or list) keeps one copy of the key column.
+    code: |
+      orders.join(customers, "customer_id", "inner")
+      orders.join(customers, "customer_id", "left")
+      orders.join(customers, "customer_id", "left_semi")     # orders that have a customer
+      orders.join(customers, "customer_id", "left_anti")     # orders with no matching customer
+    tags: [joins]
+
+  - id: spark-009
+    level: beginner
+    question: "Explain write modes and partitionBy. What is dynamic partition overwrite?"
+    answer: |
+      Modes: append, overwrite, ignore, errorifexists (the default).
+      partitionBy writes one folder per value, which allows partition pruning on reads.
+      A plain overwrite replaces the whole target path. With dynamic partition overwrite, only the partitions
+      present in the incoming data are replaced.
+    code: |
+      spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+
+      (df.write
+         .mode("overwrite")
+         .partitionBy("order_date")
+         .parquet("/lake/orders"))
+    tags: [write, partitioning]
+
+  - id: spark-010
+    level: beginner
+    question: "cache vs persist. When should you cache, and how do you release memory?"
+    answer: |
+      cache() is persist() with the default storage level (MEMORY_AND_DISK for DataFrames).
+      persist lets you choose the level (MEMORY_ONLY, DISK_ONLY, MEMORY_AND_DISK_SER and so on).
+      Caching is lazy: the data is stored when the first action runs.
+      Cache only data that is reused several times, and call unpersist when finished.
+    code: |
+      from pyspark import StorageLevel
+
+      base = df.filter("amount > 0")
+      base.persist(StorageLevel.MEMORY_AND_DISK)
+      base.count()                               # materialises the cache
+      base.groupBy("region").count().show()      # reuses cached data
+      base.unpersist()
+    tags: [cache, performance]
+
+  - id: spark-011
+    level: beginner
+    question: "Parquet vs CSV vs JSON vs Avro vs ORC. Why is Parquet the usual choice?"
+    answer: |
+      Parquet and ORC are columnar and compressed, store the schema, and support column pruning and predicate
+      pushdown, so analytical queries read far less data. CSV and JSON are row-based text formats that are
+      human readable but slow and weakly typed. Avro is row-based with strong schema evolution support,
+      common for Kafka and streaming. Delta Lake adds a transaction log on top of Parquet files.
+    code: |
+      df.write.parquet("/out/p")
+      df.write.format("orc").save("/out/o")
+      df.write.json("/out/j")
+      df.write.format("avro").save("/out/a")     # needs the spark-avro package
+    tags: [file-formats, parquet]
+
+  - id: spark-012
+    level: beginner
+    question: "Coding: word count using the DataFrame API and using RDDs."
+    answer: |
+      DataFrame version: split, explode, group, count. RDD version: flatMap, map, reduceByKey.
+      Prefer reduceByKey over groupByKey because it combines values on the map side before the shuffle.
+    code: |
+      lines = spark.read.text("/data/book.txt")
+      counts = (lines.select(F.explode(F.split(F.lower("value"), r"\W+")).alias("word"))
+                     .filter(F.col("word") != "")
+                     .groupBy("word").count()
+                     .orderBy(F.desc("count")))
+      counts.show(10)
+
+      # RDD version
+      top = (spark.sparkContext.textFile("/data/book.txt")
+                  .flatMap(lambda line: line.lower().split())
+                  .map(lambda w: (w, 1))
+                  .reduceByKey(lambda a, b: a + b)
+                  .takeOrdered(10, key=lambda kv: -kv[1]))
+    tags: [coding, word-count, rdd]
+
+  # ---------- INTERMEDIATE ----------
+  - id: spark-013
+    level: intermediate
+    question: "Narrow vs wide transformations and shuffles. How do you spot them in a plan?"
+    answer: |
+      Narrow: each output partition depends on one input partition (filter, select, map). They are pipelined
+      inside one stage. Wide: output depends on many input partitions (groupBy, join, distinct, repartition),
+      which needs a shuffle: data is written to disk, moved over the network and read again.
+      Shuffles are usually the most expensive part of a job and they create stage boundaries.
+      The number of shuffle output partitions comes from spark.sql.shuffle.partitions (default 200).
+    code: |
+      df.filter("amount > 100").select("customer")      # narrow, same stage
+      agg = df.groupBy("customer").count()              # wide, shuffle
+      agg.explain()                                     # look for: Exchange hashpartitioning(customer, 200)
+    tags: [shuffle, performance]
+
+  - id: spark-014
+    level: intermediate
+    question: "repartition vs coalesce vs repartitionByRange: when do you use each?"
+    answer: |
+      repartition(n) does a full shuffle and gives evenly sized partitions. It can increase or decrease n,
+      and can hash on columns. coalesce(n) only decreases partitions by merging them without a full shuffle,
+      so sizes can be uneven. repartitionByRange sorts into ranges, which suits ordered data.
+      Use coalesce to cut output files cheaply and repartition to fix skew or raise parallelism.
+    code: |
+      df.rdd.getNumPartitions()
+      df.repartition(50)                        # even, full shuffle
+      df.repartition(50, "customer_id")         # co-locate rows with the same key
+      df.coalesce(5)                            # fewer partitions, no full shuffle
+      df.repartitionByRange(8, "order_date")    # range partitioning
+    tags: [partitioning, performance]
+
+  - id: spark-015
+    level: intermediate
+    question: "Coding: top 3 highest-paid employees in each department."
+    answer: |
+      Use row_number over a window partitioned by department and ordered by salary descending,
+      then filter. Use dense_rank instead if ties should all be kept.
+    code: |
+      from pyspark.sql import Window
+
+      w = Window.partitionBy("dept").orderBy(F.col("salary").desc())
+      top3 = (emp.withColumn("rn", F.row_number().over(w))
+                 .filter(F.col("rn") <= 3)
+                 .drop("rn"))
+    tags: [coding, window-functions, top-n]
+
+  - id: spark-016
+    level: intermediate
+    question: "Coding: running total, 7-day moving average and month-over-month growth."
+    answer: |
+      Use window functions with explicit row frames. A window without partitionBy moves all data to a single
+      partition, so always partition when the data is large.
+    code: |
+      from pyspark.sql import Window
+
+      w_run = (Window.partitionBy("store_id").orderBy("order_date")
+                     .rowsBetween(Window.unboundedPreceding, Window.currentRow))
+      w_ma7 = Window.partitionBy("store_id").orderBy("order_date").rowsBetween(-6, 0)
+
+      daily = (daily.withColumn("running_total", F.sum("amount").over(w_run))
+                    .withColumn("ma7", F.avg("amount").over(w_ma7)))
+
+      w_m = Window.partitionBy("store_id").orderBy("month")
+      monthly = (monthly.withColumn("prev", F.lag("revenue").over(w_m))
+                        .withColumn("mom_pct", F.round((F.col("revenue") - F.col("prev")) / F.col("prev") * 100, 2)))
+    tags: [coding, window-functions]
+
+  - id: spark-017
+    level: intermediate
+    question: "Python UDF vs Pandas UDF vs built-in functions: which is fastest and why?"
+    answer: |
+      Built-in functions run inside the JVM, are optimised by Catalyst and are the fastest.
+      Python UDFs move data row by row between the JVM and Python workers, which is slow, and Catalyst cannot
+      optimise them. Pandas UDFs use Apache Arrow to move batches and run vectorised code, so they are much
+      faster than row UDFs. Order of preference: built-in, then Spark SQL expressions, then pandas UDF,
+      then Python UDF.
+    code: |
+      import pandas as pd
+      from pyspark.sql.functions import udf, pandas_udf
+
+      @udf("string")
+      def mask_py(s):
+          return None if s is None else s[:2] + "***"
+
+      @pandas_udf("string")
+      def mask_pd(s: pd.Series) -> pd.Series:
+          return s.str[:2] + "***"
+
+      # best: no UDF at all
+      df.withColumn("masked", F.concat(F.substring("email", 1, 2), F.lit("***")))
+    tags: [udf, performance]
+
+  - id: spark-018
+    level: intermediate
+    question: "Coding: remove duplicates. dropDuplicates vs keeping the latest record per key."
+    answer: |
+      dropDuplicates(cols) keeps an arbitrary row for each key, so it is not safe when you need the latest.
+      Use row_number over a window ordered by the timestamp to control which row survives.
+    code: |
+      df.dropDuplicates(["customer_id"])        # arbitrary survivor
+      df.distinct()                             # whole-row duplicates
+
+      w = Window.partitionBy("customer_id").orderBy(F.col("updated_at").desc())
+      latest = (df.withColumn("rn", F.row_number().over(w))
+                  .filter("rn = 1")
+                  .drop("rn"))
+    tags: [coding, dedup, window-functions]
+
+  - id: spark-019
+    level: intermediate
+    question: "Work with arrays, maps and structs: explode, posexplode and explode_outer."
+    answer: |
+      explode turns each array element into a row and drops rows whose array is null or empty.
+      explode_outer keeps those rows with a null. posexplode adds the element position.
+      Struct fields are read with dot notation or star expansion, and map values with brackets.
+    code: |
+      df = spark.createDataFrame(
+          [(1, ["a", "b"], {"city": "Hyd"}), (2, [], {"city": "Blr"})],
+          "id INT, tags ARRAY<STRING>, addr MAP<STRING,STRING>")
+
+      df.select("id", F.explode("tags").alias("tag"))             # id 2 disappears
+      df.select("id", F.explode_outer("tags").alias("tag"))       # id 2 kept with null
+      df.select("id", F.posexplode("tags").alias("pos", "tag"))
+      df.select("id", F.col("addr")["city"].alias("city"))        # map access
+      # struct column: df.select("address.city") or df.select("address.*")
+    tags: [nested-data, explode]
+
+  - id: spark-020
+    level: intermediate
+    question: "Coding: parse a JSON string column into columns and flatten nested items."
+    answer: |
+      Use from_json with an explicit schema, then select fields and explode arrays.
+      schema_of_json can infer a schema from a sample, but an explicit schema is safer in production.
+    code: |
+      schema = "user STRING, items ARRAY<STRUCT<sku: STRING, qty: INT>>"
+
+      parsed = (raw.withColumn("j", F.from_json("payload", schema))
+                   .select("j.user", F.explode("j.items").alias("item"))
+                   .select("user", "item.sku", "item.qty"))
+    tags: [coding, json, nested-data]
+
+  - id: spark-021
+    level: intermediate
+    question: "How do you handle corrupt or malformed records when reading files?"
+    answer: |
+      Reader modes: PERMISSIVE (default, bad fields become null and the raw line goes to a corrupt-record column),
+      DROPMALFORMED (skip bad rows) and FAILFAST (stop on the first bad row).
+      For PERMISSIVE capture, the schema must include the _corrupt_record string column.
+      Databricks also offers a badRecordsPath option to write rejects to storage.
+    code: |
+      schema = "id INT, amount DOUBLE, _corrupt_record STRING"
+
+      df = (spark.read.option("header", True)
+                 .option("mode", "PERMISSIVE")
+                 .option("columnNameOfCorruptRecord", "_corrupt_record")
+                 .schema(schema)
+                 .csv("/data/orders.csv"))
+
+      df.cache()                                    # needed before querying only the corrupt column
+      bad = df.filter(F.col("_corrupt_record").isNotNull())
+      good = df.filter(F.col("_corrupt_record").isNull()).drop("_corrupt_record")
+    tags: [data-quality, read]
+
+  - id: spark-022
+    level: intermediate
+    question: "Common date and time functions, including time-window grouping."
+    answer: |
+      Parse strings with to_date / to_timestamp and an explicit format, and format output with date_format.
+      Use window() to bucket timestamps into fixed intervals.
+    code: |
+      d = F.to_date("d_str", "dd-MM-yyyy")
+      df.select(
+          d.alias("d"),
+          F.datediff(F.current_date(), d).alias("age_days"),
+          F.add_months(d, 1).alias("next_month"),
+          F.date_trunc("month", d).alias("month_start"),
+          F.date_format(d, "yyyy-MM").alias("ym"),
+          F.dayofweek(d).alias("dow"),
+      )
+      df.groupBy(F.window("event_ts", "1 hour")).count()     # hourly buckets
+    tags: [dates]
+
+  - id: spark-023
+    level: intermediate
+    question: "Pivot and unpivot a DataFrame."
+    answer: |
+      pivot turns row values into columns. Pass the list of values so Spark does not need an extra job to
+      discover them. Unpivot uses DataFrame.unpivot in Spark 3.4+, or the stack expression in older versions.
+    code: |
+      wide = sales.groupBy("product").pivot("quarter", ["Q1", "Q2", "Q3", "Q4"]).sum("revenue")
+
+      # unpivot, Spark 3.4+
+      long_df = wide.unpivot("product", ["Q1", "Q2", "Q3", "Q4"], "quarter", "revenue")
+
+      # unpivot, older versions
+      long_df = wide.select(
+          "product",
+          F.expr("stack(4, 'Q1', Q1, 'Q2', Q2, 'Q3', Q3, 'Q4', Q4) as (quarter, revenue)"))
+    tags: [pivot, reshaping]
+
+  - id: spark-024
+    level: intermediate
+    question: "What are broadcast variables and accumulators? What are the caveats?"
+    answer: |
+      A broadcast variable ships a read-only value to each executor once instead of with every task.
+      An accumulator is a write-only (from tasks) counter that the driver reads.
+      Caveat: accumulator updates inside transformations can be counted more than once if tasks are retried
+      or stages recomputed, so rely on them only in actions such as foreach.
+      For joins with small tables, prefer a broadcast join over manual broadcast variables.
+    code: |
+      lookup = spark.sparkContext.broadcast({"IN": "India", "US": "United States"})
+
+      @F.udf("string")
+      def country_name(code):
+          return lookup.value.get(code)
+
+      bad_rows = spark.sparkContext.accumulator(0)
+
+      def check(row):
+          if row.amount is not None and row.amount < 0:
+              bad_rows.add(1)
+
+      df.foreach(check)             # action, so the count is reliable
+      print(bad_rows.value)
+    tags: [broadcast, accumulator]
+
+  - id: spark-025
+    level: intermediate
+    question: "How do you read an execution plan with explain()? What should you look for?"
+    answer: |
+      explain() shows the physical plan, explain("formatted") is easier to read, and explain("extended")
+      also shows the parsed, analysed and optimised logical plans.
+      Look for: Exchange (shuffles), the join type (BroadcastHashJoin vs SortMergeJoin), PushedFilters and
+      PartitionFilters on the scan, ReadSchema (are only needed columns read?), and AdaptiveSparkPlan.
+      Compare with the SQL tab in the Spark UI for real row counts and spill.
+    code: |
+      q = orders.join(customers, "customer_id").filter("amount > 100").select("name", "amount")
+      q.explain("formatted")
+    tags: [explain, performance, spark-ui]

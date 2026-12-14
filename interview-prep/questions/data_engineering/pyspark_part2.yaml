@@ -1,0 +1,488 @@
+topic: PySpark
+questions:
+  # ---------- INTERMEDIATE (continued) ----------
+  - id: spark-026
+    level: intermediate
+    question: "Explain predicate pushdown and partition pruning."
+    answer: |
+      Partition pruning skips whole folders when a filter is on the partition column.
+      Predicate pushdown sends filters to the file reader (Parquet row-group statistics), so less data is read.
+      Together with column pruning they are the main reasons columnar formats are fast.
+      Filters through Python UDFs are not pushed down, and wrapping the column in a function can block pruning,
+      so compare the column directly with a literal where possible.
+    code: |
+      orders = spark.read.parquet("/lake/orders")            # partitioned by order_date
+      orders.filter(F.col("order_date") == "2026-12-01").explain()
+      # look for PartitionFilters: [... (order_date = 2026-12-01)]
+      # and PushedFilters: [...] on other columns
+    tags: [pushdown, partition-pruning, performance]
+
+  - id: spark-027
+    level: intermediate
+    question: "What is the small files problem and how do you fix it?"
+    answer: |
+      Many tiny files slow reads (file listing, one task per small file) and overload the metastore and storage.
+      Causes: too many shuffle partitions at write time, over-partitioning (high-cardinality partition columns),
+      and streaming micro-batches. Fixes: repartition or coalesce before writing, use maxRecordsPerFile,
+      enable AQE partition coalescing, partition on a lower-cardinality column, and compact regularly
+      (OPTIMIZE on Delta). Never overwrite a path you are reading from in the same job.
+    code: |
+      (df.repartition("order_date")
+         .write.option("maxRecordsPerFile", 1_000_000)
+         .partitionBy("order_date")
+         .mode("overwrite")
+         .parquet("/lake/orders_compacted"))          # write to a new path, then swap
+
+      # Delta Lake
+      spark.sql("OPTIMIZE sales.orders")
+    tags: [small-files, performance]
+
+  - id: spark-028
+    level: intermediate
+    question: "How do you handle schema evolution and schema drift?"
+    answer: |
+      New columns can be merged with mergeSchema (Parquet read, or Delta write). Type changes need explicit casts,
+      and renames or drops need Delta column mapping. Good practice: agree a data contract, validate incoming
+      schemas, quarantine bad files, and keep raw data in a bronze layer so you can reprocess.
+    code: |
+      df = spark.read.option("mergeSchema", "true").parquet("/lake/events")
+
+      (new_df.write.format("delta")
+             .mode("append")
+             .option("mergeSchema", "true")
+             .saveAsTable("silver.events"))
+
+      expected = {"id", "event", "ts"}
+      missing = expected - set(new_df.columns)
+      assert not missing, f"Missing columns: {missing}"
+    tags: [schema-evolution, delta]
+
+  - id: spark-029
+    level: intermediate
+    question: "Coding: compare two DataFrames and find mismatched rows."
+    answer: |
+      exceptAll returns rows in one DataFrame that are not in the other and keeps duplicates.
+      subtract is EXCEPT DISTINCT. For value-level differences by key, full outer join and compare
+      with eqNullSafe so nulls compare correctly. Columns must have the same order and types for set operations.
+    code: |
+      only_in_a = a.exceptAll(b)
+      only_in_b = b.exceptAll(a)
+      print(a.count(), b.count(), only_in_a.count(), only_in_b.count())
+
+      diff = (a.alias("a").join(b.alias("b"), "id", "full_outer")
+                .filter(~F.col("a.amount").eqNullSafe(F.col("b.amount"))))
+    tags: [coding, data-quality, reconciliation]
+
+  - id: spark-030
+    level: intermediate
+    question: "Coding: count nulls per column and run basic data quality checks."
+    answer: |
+      Build one aggregation with a list comprehension so the data is scanned only once.
+      For float columns also check isnan, and for strings check empty values.
+    code: |
+      null_counts = df.select([F.sum(F.col(c).isNull().cast("int")).alias(c) for c in df.columns])
+      null_counts.show()
+
+      total = df.count()
+      null_pct = df.select([(F.sum(F.col(c).isNull().cast("int")) / total * 100).alias(c) for c in df.columns])
+
+      # simple checks
+      dup_keys = df.groupBy("order_id").count().filter("count > 1").count()
+      neg_amounts = df.filter("amount < 0").count()
+      assert dup_keys == 0, f"{dup_keys} duplicate order_ids"
+      assert neg_amounts == 0, f"{neg_amounts} negative amounts"
+    tags: [coding, data-quality]
+
+  - id: spark-031
+    level: intermediate
+    question: "How do you avoid duplicate or ambiguous column names after a join?"
+    answer: |
+      Joining on column names (a string or list) keeps one key column. For expression joins both key columns
+      remain, which causes ambiguous reference errors, so alias the DataFrames or drop one key afterwards.
+      Null keys never match in an equality join, so use eqNullSafe when nulls should match.
+    code: |
+      orders.join(customers, ["customer_id"], "left")                 # single key column
+
+      j = (orders.alias("o")
+                 .join(customers.alias("c"), F.col("o.customer_id") == F.col("c.customer_id"), "left")
+                 .select("o.order_id", "o.amount", "c.name"))
+
+      a.join(b, (a.id == b.id) & (a.dt == b.dt), "inner")             # multiple conditions
+    tags: [joins, gotcha]
+
+  - id: spark-032
+    level: intermediate
+    question: "Coding: implement an incremental load using a watermark column."
+    answer: |
+      Read the last watermark from a control table, pull only newer rows, merge them into the target, and update
+      the watermark last, only after the merge succeeded, so a failed run can safely be re-run.
+    code: |
+      from delta.tables import DeltaTable
+
+      last = (spark.table("ctl.watermarks").filter("table_name = 'orders'")
+                   .select("last_ts").first()[0])
+
+      new = spark.table("src.orders").filter(F.col("updated_at") > F.lit(last))
+
+      if new.limit(1).count() > 0:
+          new_max = new.agg(F.max("updated_at")).first()[0]
+
+          (DeltaTable.forName(spark, "tgt.orders").alias("t")
+              .merge(new.alias("s"), "t.order_id = s.order_id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute())
+
+          spark.sql(f"UPDATE ctl.watermarks SET last_ts = '{new_max}' WHERE table_name = 'orders'")
+    tags: [coding, incremental-load, delta]
+
+  # ---------- ADVANCED ----------
+  - id: spark-033
+    level: advanced
+    question: "How do you detect and fix data skew?"
+    answer: |
+      Detect: in the Spark UI a few tasks in a stage take far longer or read far more data than the median,
+      or some tasks spill or fail with OOM. Confirm by counting rows per key.
+      Fixes: enable AQE skew join handling, broadcast the small side, filter or isolate null and hot keys,
+      salt the keys, or use two-stage aggregation for skewed groupBy.
+    code: |
+      df.groupBy("key").count().orderBy(F.desc("count")).show(10)     # find hot keys
+
+      # two-stage aggregation with salting
+      salted = df.withColumn("salt", (F.rand() * 10).cast("int"))
+      stage1 = salted.groupBy("key", "salt").agg(F.sum("amount").alias("part"))
+      final = stage1.groupBy("key").agg(F.sum("part").alias("total"))
+
+      # salted join: salt the big side, replicate the small side
+      N = 10
+      big = big.withColumn("salt", (F.rand() * N).cast("int"))
+      small = small.withColumn("salt", F.explode(F.array([F.lit(i) for i in range(N)])))
+      joined = big.join(small, ["key", "salt"])
+    tags: [skew, performance, coding]
+
+  - id: spark-034
+    level: advanced
+    question: "What is Adaptive Query Execution (AQE) and what does it optimise?"
+    answer: |
+      AQE re-optimises the plan at runtime using real shuffle statistics. It is on by default from Spark 3.2.
+      It can coalesce small shuffle partitions, switch a sort-merge join to a broadcast join when one side turns
+      out to be small, and split skewed partitions in a join. Before the query runs, explain shows
+      AdaptiveSparkPlan isFinalPlan=false because the final plan is known only after execution.
+    code: |
+      spark.conf.set("spark.sql.adaptive.enabled", "true")
+      spark.conf.set("spark.sql.adaptive.coalescePartitions.enabled", "true")
+      spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+      spark.conf.set("spark.sql.adaptive.advisoryPartitionSizeInBytes", "128m")
+    tags: [aqe, performance]
+
+  - id: spark-035
+    level: advanced
+    question: "Broadcast join: when to use it, how to force it, and what are the limits?"
+    answer: |
+      Use it when one side is small enough to fit in memory on the driver and every executor.
+      Spark automatically broadcasts tables below spark.sql.autoBroadcastJoinThreshold (default 10 MB);
+      -1 disables it. The broadcast side cannot be the preserved side of an outer join.
+      Broadcasting something too large causes driver or executor OOM and broadcast timeouts.
+      Stale or missing table statistics can make Spark choose wrongly, so use a hint when you know better.
+    code: |
+      from pyspark.sql.functions import broadcast
+
+      orders.join(broadcast(dim_country), "country_id")
+      orders.join(dim_country.hint("broadcast"), "country_id")
+
+      spark.conf.set("spark.sql.autoBroadcastJoinThreshold", 50 * 1024 * 1024)   # 50 MB
+      spark.conf.set("spark.sql.broadcastTimeout", 600)
+    tags: [joins, broadcast, performance]
+
+  - id: spark-036
+    level: advanced
+    question: "Explain Spark join strategies and join hints."
+    answer: |
+      Broadcast hash join: small side broadcast, no shuffle of the big side (fastest).
+      Sort-merge join: the default for large equi-joins, shuffles and sorts both sides.
+      Shuffle hash join: shuffles and builds a hash table per partition, avoids the sort.
+      Broadcast nested loop and cartesian: for non-equi joins, very expensive.
+      Hints: broadcast, merge, shuffle_hash, shuffle_replicate_nl.
+    code: |
+      big.join(small.hint("broadcast"), "id").explain()        # BroadcastHashJoin
+      big.join(other.hint("merge"), "id").explain()            # SortMergeJoin
+      big.join(other.hint("shuffle_hash"), "id").explain()     # ShuffledHashJoin
+    tags: [joins, performance]
+
+  - id: spark-037
+    level: advanced
+    question: "Why do Spark jobs fail with OutOfMemory errors, and how do you fix them?"
+    answer: |
+      Common causes: collect() or toPandas() on large data (driver OOM), too few partitions so each task is huge,
+      data skew, broadcasting a table that is too big, heavy Python UDFs or pandas UDFs, and too little
+      memory overhead for off-heap and Python workers.
+      Fixes: avoid collecting, aggregate or limit first, increase partitions, handle skew, raise
+      spark.executor.memoryOverhead or executor memory, reduce broadcast size, replace UDFs with built-ins.
+      Spilling to disk is normal under memory pressure but a sign to add partitions.
+    code: |
+      # safer than collect()
+      for row in df.limit(1000).toLocalIterator():
+          ...
+
+      spark.conf.set("spark.sql.shuffle.partitions", 800)
+      # spark-submit --executor-memory 16g --conf spark.executor.memoryOverhead=3g ...
+    tags: [oom, memory, troubleshooting]
+
+  - id: spark-038
+    level: advanced
+    question: "How do you size executors? Work through an example: 10 nodes, 16 cores and 64 GB each."
+    answer: |
+      Leave 1 core and about 1 GB per node for the OS and daemons: 15 cores and 63 GB usable.
+      A common rule is about 5 cores per executor, which gives 3 executors per node and 30 in total
+      (29 if one slot is kept for the YARN application master).
+      Memory per executor is roughly 63 / 3 = 21 GB, minus about 10 percent for overhead: around 19 GB.
+      Then size partitions at roughly 128 MB with 2 to 4 tasks per core. This is a starting point:
+      measure in the Spark UI, and consider dynamic allocation on shared clusters.
+    code: |
+      # spark-submit --num-executors 29 --executor-cores 5 --executor-memory 19g \
+      #   --conf spark.executor.memoryOverhead=2g --conf spark.sql.shuffle.partitions=580 app.py
+      # 580 = 29 executors x 5 cores x 4 tasks per core
+    tags: [tuning, cluster-sizing]
+
+  - id: spark-039
+    level: advanced
+    question: "Explain the Catalyst optimizer and Tungsten."
+    answer: |
+      Catalyst turns your query into an analysed logical plan, applies rule-based and cost-based optimisations
+      (predicate pushdown, column pruning, constant folding, join reordering), then generates physical plans
+      and picks one. Tungsten improves execution with a compact binary memory format, off-heap memory,
+      cache-aware computation and whole-stage code generation that fuses operators into one loop.
+    code: |
+      q = orders.join(customers, "customer_id").filter(F.col("amount") > 100)
+      q.explain("extended")
+      # Optimized Logical Plan: the filter is pushed below the join, only needed columns are read
+      # Physical Plan: WholeStageCodegen nodes show Tungsten code generation
+    tags: [catalyst, tungsten, internals]
+
+  - id: spark-040
+    level: advanced
+    question: "checkpoint vs persist. When do you break lineage?"
+    answer: |
+      persist keeps the lineage, so lost partitions are recomputed from the start. checkpoint writes data to reliable
+      storage and truncates the lineage. Use it for very long lineages or iterative algorithms (ML, graph loops)
+      where the plan grows each iteration and slows planning or causes stack overflow.
+      localCheckpoint is faster but stores on executors and is not fault tolerant.
+    code: |
+      spark.sparkContext.setCheckpointDir("/tmp/checkpoints")
+
+      df = initial
+      for i in range(50):
+          df = df.withColumn("x", F.col("x") * 1.01)
+          if i % 10 == 0:
+              df = df.checkpoint()          # eager by default, truncates the plan
+    tags: [checkpoint, lineage]
+
+  - id: spark-041
+    level: advanced
+    question: "Bucketing vs partitioning: when do you use each?"
+    answer: |
+      Partitioning creates a folder per value and suits low-cardinality filter columns such as date.
+      Bucketing hashes a column into a fixed number of files. If two tables are bucketed on the join key with the
+      same bucket count, Spark can join them without shuffling. Bucketing needs saveAsTable (a metastore).
+      It is less common now because Delta Lake does not support it and AQE plus broadcast cover many cases.
+    code: |
+      (orders.write.bucketBy(64, "customer_id").sortBy("customer_id")
+             .mode("overwrite").saveAsTable("orders_b"))
+      (customers.write.bucketBy(64, "customer_id").sortBy("customer_id")
+                .mode("overwrite").saveAsTable("customers_b"))
+
+      spark.table("orders_b").join(spark.table("customers_b"), "customer_id").explain()
+      # expected: no Exchange on either side before the SortMergeJoin
+    tags: [bucketing, partitioning, joins]
+
+  - id: spark-042
+    level: advanced
+    question: "A PySpark job is slow. Walk through how you optimise it, with a before and after."
+    answer: |
+      1) Open the Spark UI: find the slow stage, check skew (max vs median task time), spill and shuffle size.
+      2) Reduce data early: select only needed columns, filter early, use partitioned Parquet or Delta.
+      3) Replace Python UDFs with built-in functions.
+      4) Fix joins: broadcast small tables, handle skew, enable AQE.
+      5) Tune partition counts (about 128 MB per partition).
+      6) Cache only DataFrames reused by several actions, and never collect large data to the driver.
+    code: |
+      # BEFORE
+      rows = df.collect()                                   # driver OOM risk
+      @F.udf("string")
+      def clean(x): return x.strip().lower()
+      out = df.withColumn("name", clean("name")).join(dim, "id")     # big shuffle, slow UDF
+
+      # AFTER
+      out = (df.select("id", "name", "amount")              # prune columns early
+               .filter("amount > 0")                        # filter early
+               .withColumn("name", F.lower(F.trim("name"))) # built-ins instead of a UDF
+               .join(F.broadcast(dim), "id"))               # small dimension: no shuffle of the big side
+    tags: [optimisation, tuning, coding]
+
+  - id: spark-043
+    level: advanced
+    question: "Coding: sessionize clickstream events with a 30-minute inactivity gap."
+    answer: |
+      Use lag to find the gap from the previous event, flag a new session when the gap exceeds 30 minutes
+      (or there is no previous event), and take a running sum of the flags as the session id.
+    code: |
+      w = Window.partitionBy("user_id").orderBy("event_time")
+
+      x = (events
+           .withColumn("prev", F.lag("event_time").over(w))
+           .withColumn("new_session",
+                       F.when(F.col("prev").isNull() |
+                              ((F.col("event_time").cast("long") - F.col("prev").cast("long")) > 1800), 1)
+                        .otherwise(0))
+           .withColumn("session_id",
+                       F.sum("new_session").over(w.rowsBetween(Window.unboundedPreceding, Window.currentRow))))
+
+      sessions = (x.groupBy("user_id", "session_id")
+                   .agg(F.min("event_time").alias("session_start"),
+                        F.max("event_time").alias("session_end"),
+                        F.count("*").alias("events")))
+    tags: [coding, window-functions, sessionization]
+
+  - id: spark-044
+    level: advanced
+    question: "Structured Streaming basics: sources, sinks, output modes, triggers and checkpoints."
+    answer: |
+      A stream is an unbounded table. Sources: Kafka, files, Delta, Event Hubs. Sinks: Delta, files, Kafka,
+      foreachBatch. Output modes: append (only new rows), update (changed rows), complete (whole result).
+      Triggers: processingTime (micro-batch interval), availableNow (process everything available, then stop,
+      good for incremental batch), once. The checkpoint location stores offsets and state so the query can
+      restart where it stopped.
+    code: |
+      raw = (spark.readStream.format("kafka")
+                  .option("kafka.bootstrap.servers", "host:9092")
+                  .option("subscribe", "orders").load())
+
+      parsed = (raw.select(F.from_json(F.col("value").cast("string"), "order_id INT, amount DOUBLE, ts TIMESTAMP").alias("j"))
+                   .select("j.*"))
+
+      q = (parsed.writeStream.format("delta")
+                 .outputMode("append")
+                 .option("checkpointLocation", "/chk/orders")
+                 .trigger(processingTime="1 minute")
+                 .start("/lake/bronze/orders"))
+    tags: [streaming]
+
+  - id: spark-045
+    level: advanced
+    question: "Streaming: what are watermarks and how do windowed aggregations handle late data?"
+    answer: |
+      The watermark is the maximum event time seen so far minus the allowed lateness. State for windows older
+      than the watermark is dropped, and events later than that are ignored. In append mode, a window's result is
+      emitted only after the watermark passes the end of the window. In update mode, results update as data arrives.
+      Without a watermark, state grows forever.
+    code: |
+      agg = (parsed.withWatermark("ts", "10 minutes")
+                   .groupBy(F.window("ts", "5 minutes"), "store_id")
+                   .agg(F.sum("amount").alias("sales")))
+
+      (agg.writeStream.outputMode("append")
+          .format("delta")
+          .option("checkpointLocation", "/chk/sales_5m")
+          .start("/lake/gold/sales_5m"))
+    tags: [streaming, watermark]
+
+  - id: spark-046
+    level: advanced
+    question: "Coding: upsert streaming data into a Delta table with foreachBatch."
+    answer: |
+      foreachBatch gives you each micro-batch as a normal DataFrame, so you can use batch-only operations such as
+      MERGE. Deduplicate inside the batch first because MERGE fails when several source rows match one target row.
+      MERGE is idempotent for a given key, which makes replays after a failure safe.
+    code: |
+      from delta.tables import DeltaTable
+
+      def upsert(batch_df, batch_id):
+          src = batch_df.dropDuplicates(["order_id"])
+          (DeltaTable.forName(spark, "silver.orders").alias("t")
+              .merge(src.alias("s"), "t.order_id = s.order_id")
+              .whenMatchedUpdateAll()
+              .whenNotMatchedInsertAll()
+              .execute())
+
+      (parsed.writeStream
+             .foreachBatch(upsert)
+             .option("checkpointLocation", "/chk/silver_orders")
+             .start())
+    tags: [coding, streaming, delta, upsert]
+
+  - id: spark-047
+    level: advanced
+    question: "How does Structured Streaming achieve fault tolerance and exactly-once processing?"
+    answer: |
+      Three pieces work together: a replayable source (offsets can be re-read), checkpointing with a write-ahead log
+      of offsets plus state, and an idempotent or transactional sink (Delta, or MERGE keyed on a unique id).
+      On restart Spark replays from the last committed offsets. Use a unique checkpoint location per query.
+      Some query changes (for example changing the aggregation keys) are not compatible with an old checkpoint.
+    code: |
+      q = parsed.writeStream.format("delta").option("checkpointLocation", "/chk/orders").start("/lake/orders")
+      print(q.status)            # is it active, is data available
+      print(q.lastProgress)      # input rows, processing rate, batch id, offsets
+    tags: [streaming, reliability]
+
+  - id: spark-048
+    level: advanced
+    question: "How do you count distinct values or percentiles on billions of rows efficiently?"
+    answer: |
+      Exact countDistinct needs a full shuffle of all distinct values. approx_count_distinct uses HyperLogLog++ with
+      a configurable relative error (default 5 percent), and is far cheaper. percentile_approx is the same idea for
+      quantiles. Use exact counts only when the business needs exact numbers.
+    code: |
+      df.agg(F.countDistinct("user_id"))                          # exact, expensive
+      df.agg(F.approx_count_distinct("user_id", rsd=0.02))        # about 2 percent error
+      df.agg(F.percentile_approx("amount", [0.5, 0.95, 0.99], 10000))
+    tags: [performance, approximation]
+
+  - id: spark-049
+    level: advanced
+    question: "Coding: flatten a deeply nested DataFrame generically."
+    answer: |
+      Loop over the schema: expand struct columns into prefixed columns and explode array columns,
+      until no complex types remain. Use explode_outer so rows with empty arrays are not lost.
+      Be careful because exploding arrays multiplies rows.
+    code: |
+      from pyspark.sql.types import StructType, ArrayType
+
+      def flatten(df):
+          while True:
+              complex_cols = [f for f in df.schema.fields
+                              if isinstance(f.dataType, (StructType, ArrayType))]
+              if not complex_cols:
+                  return df
+              f = complex_cols[0]
+              if isinstance(f.dataType, StructType):
+                  expanded = [F.col(f"`{f.name}`.`{c.name}`").alias(f"{f.name}_{c.name}")
+                              for c in f.dataType.fields]
+                  df = df.select("*", *expanded).drop(f.name)
+              else:
+                  df = df.withColumn(f.name, F.explode_outer(F.col(f"`{f.name}`")))
+
+      flat = flatten(nested_df)
+    tags: [coding, nested-data, json]
+
+  - id: spark-050
+    level: advanced
+    question: "Scenario: you must join two 1 TB tables. How do you approach it?"
+    answer: |
+      1) Check the join keys: cardinality, nulls and skew.
+      2) Reduce both sides first: filter by date and select only needed columns, ideally pre-aggregating one side.
+      3) A broadcast is impossible, so this will be a sort-merge join: enable AQE and size shuffle partitions at about
+         128 MB each (roughly total shuffled size divided by 128 MB, then tune).
+      4) Handle skew with AQE skew join or salting. Remove null keys before joining.
+      5) If the join repeats daily, store both tables partitioned or bucketed on the key, or process only new data incrementally.
+      6) Give executors enough memory, watch spill and shuffle metrics in the Spark UI, and write output with sensible file sizes.
+    code: |
+      spark.conf.set("spark.sql.adaptive.enabled", "true")
+      spark.conf.set("spark.sql.adaptive.skewJoin.enabled", "true")
+      spark.conf.set("spark.sql.shuffle.partitions", 8000)      # starting point, then tune
+
+      a = big_a.filter("dt >= '2026-01-01'").select("key", "col_a").filter(F.col("key").isNotNull())
+      b = big_b.filter("dt >= '2026-01-01'").select("key", "col_b").filter(F.col("key").isNotNull())
+
+      out = a.join(b, "key")
+      out.write.mode("overwrite").parquet("/lake/joined")
+    tags: [scenario, joins, optimisation]

@@ -1,0 +1,497 @@
+topic: SQL
+questions:
+  # ---------- BEGINNER ----------
+  - id: sql-021
+    level: beginner
+    question: "What are DDL, DML, DQL, DCL and TCL?"
+    answer: |
+      DDL defines structure: CREATE, ALTER, DROP, TRUNCATE.
+      DML changes data: INSERT, UPDATE, DELETE, MERGE.
+      DQL queries data: SELECT.
+      DCL controls access: GRANT, REVOKE.
+      TCL controls transactions: COMMIT, ROLLBACK, SAVEPOINT.
+    code: |
+      CREATE TABLE t (id INT);          -- DDL
+      INSERT INTO t VALUES (1);         -- DML
+      SELECT * FROM t;                  -- DQL
+      GRANT SELECT ON t TO analyst;     -- DCL
+      COMMIT;                           -- TCL
+    tags: [basics]
+
+  - id: sql-022
+    level: beginner
+    question: "CHAR vs VARCHAR vs NVARCHAR?"
+    answer: |
+      CHAR(n) is fixed length and padded with spaces. VARCHAR(n) is variable length.
+      NVARCHAR stores Unicode (SQL Server uses 2 bytes per character), so use it for multilingual text.
+      Prefer VARCHAR for codes and ASCII data, and avoid oversized lengths without reason.
+    code: |
+      CREATE TABLE customer (
+        country_code CHAR(2),
+        email        VARCHAR(255),
+        full_name    NVARCHAR(200)
+      );
+    tags: [data-types]
+
+  - id: sql-023
+    level: beginner
+    question: "What is the logical order of execution of a SELECT query?"
+    answer: |
+      FROM and JOIN, then WHERE, GROUP BY, HAVING, SELECT, DISTINCT, ORDER BY, and finally LIMIT/TOP.
+      This is why a column alias defined in SELECT cannot be used in WHERE, but can be used in ORDER BY.
+    code: |
+      -- fails in most databases: alias not available in WHERE yet
+      SELECT salary * 12 AS annual FROM emp WHERE annual > 100000;
+
+      -- works
+      SELECT salary * 12 AS annual FROM emp WHERE salary * 12 > 100000 ORDER BY annual;
+    tags: [fundamentals, execution-order]
+
+  - id: sql-024
+    level: beginner
+    question: "How does the CASE expression work?"
+    answer: |
+      CASE returns the first matching branch (searched form: CASE WHEN condition ...;
+      simple form: CASE column WHEN value ...). Without ELSE it returns NULL.
+      It works in SELECT, WHERE, ORDER BY and inside aggregates.
+    code: |
+      SELECT emp_id, salary,
+             CASE WHEN salary >= 100000 THEN 'high'
+                  WHEN salary >=  50000 THEN 'mid'
+                  ELSE 'low' END AS band
+      FROM emp;
+    tags: [case]
+
+  - id: sql-025
+    level: beginner
+    question: "What is a self join? Show employees with their managers."
+    answer: |
+      A self join joins a table to itself using aliases. Use LEFT JOIN so employees without a manager
+      (the CEO) are still returned.
+    code: |
+      SELECT e.name AS employee, m.name AS manager
+      FROM emp e
+      LEFT JOIN emp m ON e.manager_id = m.emp_id;
+    tags: [joins, self-join]
+
+  - id: sql-026
+    level: beginner
+    question: "View vs materialized view?"
+    answer: |
+      A view stores only the query and runs it every time. A materialized view stores the result physically,
+      so reads are fast but it must be refreshed and uses storage.
+      Syntax and refresh behaviour vary: PostgreSQL, Oracle, Snowflake and Databricks have materialized views,
+      SQL Server uses indexed views.
+    code: |
+      CREATE VIEW v_active_customers AS
+      SELECT * FROM customers WHERE status = 'active';
+
+      CREATE MATERIALIZED VIEW mv_daily_sales AS
+      SELECT order_date, SUM(amount) AS total FROM orders GROUP BY order_date;
+    tags: [views]
+
+  # ---------- INTERMEDIATE ----------
+  - id: sql-027
+    level: intermediate
+    question: "What is a CROSS JOIN and when is it useful?"
+    answer: |
+      It returns the Cartesian product (every row of A with every row of B).
+      A common use is building a complete grid, such as every date by every store,
+      and then LEFT JOINing facts to it so missing days show as zero.
+    code: |
+      SELECT d.cal_date, s.store_id, COALESCE(f.sales, 0) AS sales
+      FROM calendar d
+      CROSS JOIN stores s
+      LEFT JOIN daily_sales f ON f.cal_date = d.cal_date AND f.store_id = s.store_id;
+    tags: [joins, cross-join]
+
+  - id: sql-028
+    level: intermediate
+    question: "Find customers who have never placed an order."
+    answer: |
+      Use an anti-join: NOT EXISTS, or LEFT JOIN with a NULL check on the right side.
+      Both usually produce the same plan. Avoid NOT IN when NULLs are possible.
+    code: |
+      SELECT c.*
+      FROM customers c
+      LEFT JOIN orders o ON o.customer_id = c.customer_id
+      WHERE o.order_id IS NULL;
+    tags: [joins, anti-join]
+
+  - id: sql-029
+    level: intermediate
+    question: "Find employees who earn more than their manager."
+    answer: |
+      Self join the table, comparing the employee's salary with the manager's salary.
+    code: |
+      SELECT e.name, e.salary, m.name AS manager, m.salary AS manager_salary
+      FROM emp e
+      JOIN emp m ON e.manager_id = m.emp_id
+      WHERE e.salary > m.salary;
+    tags: [joins, self-join, classic]
+
+  - id: sql-030
+    level: intermediate
+    question: "Calculate each row's percentage of its group total."
+    answer: |
+      Use SUM() OVER (PARTITION BY ...) to get the group total on every row without collapsing rows.
+    code: |
+      SELECT region, product, revenue,
+             ROUND(100.0 * revenue / SUM(revenue) OVER (PARTITION BY region), 2) AS pct_of_region
+      FROM sales;
+    tags: [window-functions]
+
+  - id: sql-031
+    level: intermediate
+    question: "How do you calculate the median in SQL?"
+    answer: |
+      Use PERCENTILE_CONT(0.5) where available. It is an ordered-set aggregate in PostgreSQL, Oracle and Snowflake
+      (WITHIN GROUP), and a window function in SQL Server (needs OVER). Spark and Databricks have median()
+      and percentile_approx().
+    code: |
+      -- PostgreSQL / Snowflake / Oracle
+      SELECT dept_id,
+             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY salary) AS median_salary
+      FROM emp
+      GROUP BY dept_id;
+
+      -- SQL Server
+      SELECT DISTINCT dept_id,
+             PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY salary) OVER (PARTITION BY dept_id) AS median_salary
+      FROM emp;
+    tags: [statistics, window-functions]
+
+  - id: sql-032
+    level: intermediate
+    question: "What do NTILE and PERCENT_RANK do?"
+    answer: |
+      NTILE(n) splits ordered rows into n roughly equal buckets (quartiles, deciles).
+      Bucket sizes differ by at most one row.
+      PERCENT_RANK gives the relative rank from 0 to 1.
+    code: |
+      SELECT customer_id, total_spend,
+             NTILE(4)      OVER (ORDER BY total_spend DESC) AS spend_quartile,
+             PERCENT_RANK() OVER (ORDER BY total_spend DESC) AS pct_rank
+      FROM customer_spend;
+    tags: [window-functions, ranking]
+
+  - id: sql-033
+    level: intermediate
+    question: "Why does LAST_VALUE often return the current row, and how do you fix it?"
+    answer: |
+      With ORDER BY, the default window frame ends at the current row, so the "last" value is the current one.
+      Extend the frame to UNBOUNDED FOLLOWING. FIRST_VALUE doesn't have this problem.
+    code: |
+      SELECT emp_id, dept_id, salary,
+             FIRST_VALUE(salary) OVER (PARTITION BY dept_id ORDER BY salary DESC) AS dept_max,
+             LAST_VALUE(salary)  OVER (PARTITION BY dept_id ORDER BY salary DESC
+                                       ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS dept_min
+      FROM emp;
+    tags: [window-functions, gotcha]
+
+  - id: sql-034
+    level: intermediate
+    question: "Stored procedure vs function vs view?"
+    answer: |
+      View: a saved SELECT, no parameters.
+      Function: returns a value (scalar) or a table, can be used inside queries, and has restricted side effects.
+      Stored procedure: can run multiple statements, DML, transactions and error handling,
+      is called with EXEC/CALL, and can return result sets and output parameters.
+    code: |
+      -- T-SQL
+      CREATE FUNCTION dbo.fn_tax(@amt DECIMAL(12,2)) RETURNS DECIMAL(12,2)
+      AS BEGIN RETURN @amt * 0.18 END;
+
+      CREATE PROCEDURE dbo.usp_load_orders @load_date DATE
+      AS BEGIN
+        INSERT INTO fact_orders SELECT * FROM stg_orders WHERE order_date = @load_date;
+      END;
+    tags: [programmability]
+
+  - id: sql-035
+    level: intermediate
+    question: "Common date operations: difference, month start and month end."
+    answer: |
+      Date functions are the least portable part of SQL, so interviewers often ask for the dialect you use.
+    code: |
+      -- days between two dates
+      SELECT DATEDIFF(day, start_date, end_date);      -- SQL Server
+      SELECT end_date - start_date;                    -- PostgreSQL (date minus date = days)
+      SELECT datediff(end_date, start_date);           -- Spark / Databricks (end date first)
+
+      -- first day of month
+      SELECT DATEFROMPARTS(YEAR(d), MONTH(d), 1);      -- SQL Server
+      SELECT date_trunc('month', d);                   -- PostgreSQL, Databricks, Snowflake
+
+      -- last day of month
+      SELECT EOMONTH(d);                               -- SQL Server
+      SELECT last_day(d);                              -- Spark, Snowflake, Oracle, MySQL
+    tags: [dates, dialects]
+
+  - id: sql-036
+    level: intermediate
+    question: "Get the latest record per key (dedupe keeping the newest)."
+    answer: |
+      Number rows per key by timestamp descending and keep rn = 1.
+      Snowflake, Databricks and BigQuery have QUALIFY to filter on window results without a subquery.
+    code: |
+      SELECT * FROM (
+        SELECT t.*, ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY updated_at DESC) AS rn
+        FROM customers_raw t
+      ) x
+      WHERE rn = 1;
+
+      -- Snowflake / Databricks / BigQuery
+      SELECT * FROM customers_raw
+      QUALIFY ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY updated_at DESC) = 1;
+    tags: [dedup, window-functions]
+
+  - id: sql-037
+    level: intermediate
+    question: "Concatenate values from multiple rows into one string."
+    answer: |
+      STRING_AGG (SQL Server 2017+, PostgreSQL, Snowflake), GROUP_CONCAT (MySQL), LISTAGG (Oracle, Snowflake),
+      and in Spark array_join(collect_list(col), ', ').
+    code: |
+      SELECT dept_id, STRING_AGG(name, ', ') WITHIN GROUP (ORDER BY name) AS employees   -- SQL Server
+      FROM emp GROUP BY dept_id;
+
+      SELECT dept_id, array_join(collect_list(name), ', ') AS employees                  -- Spark
+      FROM emp GROUP BY dept_id;
+    tags: [string-aggregation]
+
+  - id: sql-038
+    level: intermediate
+    question: "Count orders per customer including customers with zero orders."
+    answer: |
+      LEFT JOIN from customers and COUNT a column of the right table, because COUNT(*) would return 1 for
+      customers with no match. Put right-table filters in the ON clause; in WHERE they turn the LEFT JOIN into
+      an INNER JOIN.
+    code: |
+      SELECT c.customer_id, COUNT(o.order_id) AS orders
+      FROM customers c
+      LEFT JOIN orders o
+             ON o.customer_id = c.customer_id
+            AND o.order_date >= '2026-01-01'
+      GROUP BY c.customer_id;
+    tags: [joins, count, gotcha]
+
+  # ---------- ADVANCED ----------
+  - id: sql-039
+    level: advanced
+    question: "Sessionize events: a new session starts after 30 minutes of inactivity."
+    answer: |
+      Flag the first event and any event more than 30 minutes after the previous one, then take a running sum
+      of the flags to produce a session id.
+    code: |
+      -- PostgreSQL syntax
+      WITH x AS (
+        SELECT user_id, event_time,
+               LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time) AS prev_time
+        FROM events
+      ),
+      flagged AS (
+        SELECT *, CASE WHEN prev_time IS NULL
+                         OR event_time - prev_time > INTERVAL '30 minutes' THEN 1 ELSE 0 END AS new_session
+        FROM x
+      ),
+      sessions AS (
+        SELECT *, SUM(new_session) OVER (PARTITION BY user_id ORDER BY event_time
+                                         ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS session_id
+        FROM flagged
+      )
+      SELECT user_id, session_id, MIN(event_time) AS session_start,
+             MAX(event_time) AS session_end, COUNT(*) AS events
+      FROM sessions
+      GROUP BY user_id, session_id;
+    tags: [window-functions, sessionization]
+
+  - id: sql-040
+    level: advanced
+    question: "How do you join a fact table to an SCD Type 2 dimension (point-in-time join)?"
+    answer: |
+      Join on the business key and require the fact date to fall inside the dimension row's validity window.
+      Use a half-open interval (start inclusive, end exclusive) and a far-future date for current rows,
+      so a date never matches two versions.
+    code: |
+      SELECT f.order_id, f.order_date, d.customer_segment
+      FROM fact_orders f
+      JOIN dim_customer d
+        ON d.customer_id = f.customer_id
+       AND f.order_date >= d.start_date
+       AND f.order_date <  COALESCE(d.end_date, DATE '9999-12-31');
+    tags: [scd2, dimensional-modelling]
+
+  - id: sql-041
+    level: advanced
+    question: "Partitioning vs indexing: what is the difference?"
+    answer: |
+      Partitioning splits one large table into pieces (usually by date), so queries that filter on the partition key
+      scan only relevant partitions (pruning), and old data can be dropped or archived cheaply.
+      An index speeds up row lookups on chosen columns. They complement each other.
+      Partitions only help when queries filter on the partition key, and too many small partitions hurt.
+    code: |
+      -- PostgreSQL declarative partitioning
+      CREATE TABLE sales (
+        sale_id   BIGINT,
+        sale_date DATE NOT NULL,
+        amount    NUMERIC
+      ) PARTITION BY RANGE (sale_date);
+
+      CREATE TABLE sales_2026_12 PARTITION OF sales
+        FOR VALUES FROM ('2026-12-01') TO ('2027-01-01');
+    tags: [partitioning, performance]
+
+  - id: sql-042
+    level: advanced
+    question: "Find employees earning more than their department's average."
+    answer: |
+      Two options: a window average (one pass over the data) or a correlated subquery (clearer but may run
+      once per row in a weak optimiser). Window functions are usually the better choice.
+    code: |
+      SELECT * FROM (
+        SELECT e.*, AVG(salary) OVER (PARTITION BY dept_id) AS dept_avg
+        FROM emp e
+      ) t
+      WHERE salary > dept_avg;
+
+      SELECT e.* FROM emp e
+      WHERE e.salary > (SELECT AVG(salary) FROM emp WHERE dept_id = e.dept_id);
+    tags: [window-functions, subquery]
+
+  - id: sql-043
+    level: advanced
+    question: "What is a deadlock and how do you prevent it?"
+    answer: |
+      Two transactions each hold a lock the other needs, so neither can continue. The database picks a victim
+      and rolls it back. Prevent it by accessing tables in a consistent order, keeping transactions short,
+      indexing so fewer rows are locked, using row-versioning isolation where available,
+      and adding retry logic in the application.
+    code: |
+      -- Session 1                         -- Session 2
+      BEGIN;                               BEGIN;
+      UPDATE a SET x = 1 WHERE id = 1;     UPDATE b SET y = 1 WHERE id = 1;
+      UPDATE b SET y = 2 WHERE id = 1;     UPDATE a SET x = 2 WHERE id = 1;   -- deadlock
+    tags: [transactions, locking]
+
+  - id: sql-044
+    level: advanced
+    question: "Rowstore vs columnstore: when do you use each?"
+    answer: |
+      Rowstore keeps whole rows together, which suits OLTP (point lookups, frequent small writes).
+      Columnstore stores each column separately with heavy compression, which suits analytics
+      (scans and aggregations over few columns of many rows). Data warehouses and lakehouse formats
+      such as Parquet and Delta use the column-oriented idea.
+    code: |
+      -- SQL Server
+      CREATE CLUSTERED COLUMNSTORE INDEX cci_fact_sales ON fact_sales;
+    tags: [storage, data-warehouse]
+
+  - id: sql-045
+    level: advanced
+    question: "Build a monthly cohort retention table."
+    answer: |
+      Assign each customer to the month of their first order (cohort), then count distinct active customers
+      by months since cohort start. Divide by the cohort size to get retention percentages.
+    code: |
+      -- PostgreSQL / Redshift style
+      WITH first_order AS (
+        SELECT customer_id, DATE_TRUNC('month', MIN(order_date)) AS cohort
+        FROM orders GROUP BY customer_id
+      ),
+      activity AS (
+        SELECT DISTINCT customer_id, DATE_TRUNC('month', order_date) AS active_month FROM orders
+      )
+      SELECT f.cohort,
+             (EXTRACT(YEAR FROM a.active_month) * 12 + EXTRACT(MONTH FROM a.active_month))
+           - (EXTRACT(YEAR FROM f.cohort) * 12 + EXTRACT(MONTH FROM f.cohort)) AS months_since,
+             COUNT(DISTINCT a.customer_id) AS active_customers
+      FROM first_order f
+      JOIN activity a USING (customer_id)
+      GROUP BY 1, 2
+      ORDER BY 1, 2;
+    tags: [analytics, cohort]
+
+  - id: sql-046
+    level: advanced
+    question: "How do you delete millions of rows without blocking the system?"
+    answer: |
+      Delete in small batches so each transaction is short, the log stays small and locks are brief.
+      Better options when possible: partition switching or dropping an old partition,
+      or copying the rows to keep into a new table and swapping it in.
+    code: |
+      -- T-SQL batch delete
+      WHILE 1 = 1
+      BEGIN
+        DELETE TOP (50000) FROM logs WHERE created_at < '2025-01-01';
+        IF @@ROWCOUNT = 0 BREAK;
+      END;
+    tags: [performance, maintenance]
+
+  - id: sql-047
+    level: advanced
+    question: "OFFSET pagination vs keyset pagination?"
+    answer: |
+      OFFSET must read and skip all earlier rows, so deep pages get slower, and results can shift if data changes.
+      Keyset (seek) pagination filters on the last seen key, uses an index, and stays fast on any page,
+      but only supports next/previous navigation and needs a unique sort key.
+    code: |
+      -- OFFSET: simple, slow for deep pages
+      SELECT * FROM orders ORDER BY order_id LIMIT 50 OFFSET 100000;
+
+      -- keyset: fast at any depth
+      SELECT * FROM orders
+      WHERE order_id > :last_seen_id
+      ORDER BY order_id
+      LIMIT 50;       -- TOP 50 in SQL Server
+    tags: [pagination, performance]
+
+  - id: sql-048
+    level: advanced
+    question: "What is parameter sniffing (SQL Server) and how do you handle it?"
+    answer: |
+      SQL Server compiles a plan using the parameter values of the first execution and reuses it.
+      If data distribution is skewed, that plan can be terrible for other values.
+      Fixes: OPTION (RECOMPILE), OPTIMIZE FOR hints, updating statistics, splitting into separate procedures
+      for very different cases, or query hints when truly needed.
+    code: |
+      SELECT * FROM orders WHERE customer_id = @cust
+      OPTION (RECOMPILE);
+    tags: [performance, sql-server]
+
+  - id: sql-049
+    level: advanced
+    question: "What is SQL injection and how do you prevent it?"
+    answer: |
+      Attackers inject SQL through unsanitised input that is concatenated into queries.
+      Prevent it with parameterised queries or prepared statements, least-privilege database accounts,
+      and input validation. Never build SQL by string formatting.
+    code: |
+      # vulnerable
+      cur.execute(f"SELECT * FROM users WHERE name = '{name}'")
+
+      # safe: parameterised (sqlite3 / psycopg style placeholders differ by driver)
+      cur.execute("SELECT * FROM users WHERE name = ?", (name,))
+    lang: python
+    tags: [security]
+
+  - id: sql-050
+    level: advanced
+    question: "Calculate funnel conversion: view, add to cart, purchase."
+    answer: |
+      Flag per user whether each step happened, then aggregate and divide step counts.
+      This counts users who reached a step at any time; add timestamp comparisons if the order must be enforced.
+    code: |
+      WITH s AS (
+        SELECT user_id,
+               MAX(CASE WHEN event = 'view'     THEN 1 ELSE 0 END) AS viewed,
+               MAX(CASE WHEN event = 'cart'     THEN 1 ELSE 0 END) AS carted,
+               MAX(CASE WHEN event = 'purchase' THEN 1 ELSE 0 END) AS purchased
+        FROM events
+        GROUP BY user_id
+      )
+      SELECT SUM(viewed) AS viewed, SUM(carted) AS carted, SUM(purchased) AS purchased,
+             ROUND(100.0 * SUM(carted)    / NULLIF(SUM(viewed), 0), 1) AS view_to_cart_pct,
+             ROUND(100.0 * SUM(purchased) / NULLIF(SUM(carted), 0), 1) AS cart_to_purchase_pct
+      FROM s;
+    tags: [analytics, funnel]
