@@ -1,0 +1,414 @@
+topic: Azure Data Factory
+questions:
+  # ---------- BEGINNER ----------
+  - id: adf-001
+    level: beginner
+    question: "What is Azure Data Factory and what are its main components?"
+    answer: |
+      Azure Data Factory (ADF) is Microsoft's cloud data integration service for building, scheduling and monitoring
+      data movement and transformation workflows (ETL and ELT) without managing servers.
+      Main components: pipeline (a logical group of activities), activity (one step), dataset (a named view of data
+      an activity reads or writes), linked service (connection information, like a connection string),
+      integration runtime (the compute that runs activities), trigger (what starts a pipeline) and parameters.
+    code: |
+      Trigger  -->  Pipeline  -->  Activities (Copy, Lookup, ForEach, Notebook ...)
+                                       |             |
+                                  Datasets      Linked services  -->  data stores / compute
+                                       \_____ run on _____/  Integration runtime
+    lang: text
+    tags: [fundamentals, components]
+
+  - id: adf-002
+    level: beginner
+    question: "Linked service vs dataset: what is the difference?"
+    answer: |
+      A linked service defines how to connect to a resource (server, storage account, credentials or managed identity).
+      A dataset points at specific data inside that resource (a table, a folder, a file) and describes its shape.
+      One linked service can be used by many datasets. Parameterise both to reuse them across tables and environments.
+    code: |
+      Linked service: ls_adls        -> storage account mystorage (managed identity)
+      Dataset:        ds_orders_csv  -> container raw, folder orders/2026-12-14, format CSV, uses ls_adls
+    lang: text
+    tags: [components, linked-service, dataset]
+
+  - id: adf-003
+    level: beginner
+    question: "What are the integration runtime types and when do you use each?"
+    answer: |
+      Azure IR: fully managed compute for cloud-to-cloud copy, data flows and activity dispatch.
+      Self-hosted IR: software you install on a machine or VM to reach on-premises or private-network data sources.
+      It only needs outbound HTTPS to Azure and supports up to 4 nodes for high availability and scale.
+      Azure-SSIS IR: a managed cluster to run existing SSIS packages in ADF.
+      There is also a managed virtual network option for the Azure IR with managed private endpoints.
+    tags: [integration-runtime, hybrid]
+
+  - id: adf-004
+    level: beginner
+    question: "What types of activities exist in ADF?"
+    answer: |
+      Data movement: Copy. Data transformation: mapping data flow, Databricks notebook or JAR or Python, stored procedure,
+      Script, HDInsight, Synapse notebook and Spark job, Azure Function. Control flow: ForEach, If Condition, Switch,
+      Until, Wait, Filter, Set and Append Variable, Execute Pipeline, Lookup, Get Metadata, Validation, Web, WebHook, Fail.
+    tags: [activities, fundamentals]
+
+  - id: adf-005
+    level: beginner
+    question: "Explain the trigger types: schedule, tumbling window and event-based."
+    answer: |
+      Schedule trigger: runs on a wall-clock schedule, and one trigger can start many pipelines.
+      Tumbling window trigger: fixed-size, contiguous, non-overlapping windows. It keeps state per window,
+      supports backfill of past windows, retries, dependencies between triggers and exposes window start and end,
+      and is one-to-one with a pipeline.
+      Event-based trigger: fires when a blob is created or deleted in storage (through Event Grid) or on a custom event.
+      You can also run manually or from the REST API, SDKs and CLI.
+    code: |
+      Schedule:         daily at 02:00 UTC
+      Tumbling window:  @trigger().outputs.windowStartTime  /  @trigger().outputs.windowEndTime
+      Storage event:    @triggerBody().folderPath  /  @triggerBody().fileName
+    lang: text
+    tags: [triggers]
+
+  - id: adf-006
+    level: beginner
+    question: "How does the Copy activity work and which settings affect speed?"
+    answer: |
+      The Copy activity reads from a source and writes to a sink using the integration runtime, with built-in
+      connectors and format conversion (CSV, JSON, Parquet, Avro, ORC and others), optional column mapping and fault
+      tolerance. Throughput depends on Data Integration Units (DIUs) on the Azure IR, degree of parallelism
+      (parallelCopies), source partitioning, file sizes and formats, the sink's limits, and for the
+      self-hosted IR, the node's resources and network.
+    code: |
+      {
+        "name": "CopyOrders",
+        "type": "Copy",
+        "typeProperties": {
+          "source": {"type": "AzureSqlSource"},
+          "sink": {"type": "ParquetSink"},
+          "parallelCopies": 8,
+          "dataIntegrationUnits": 16
+        }
+      }
+    lang: json
+    tags: [copy-activity, performance]
+
+  - id: adf-007
+    level: beginner
+    question: "What is the difference between control flow and data flow in ADF?"
+    answer: |
+      Control flow is orchestration at pipeline level: sequencing activities, branching, looping, passing parameters,
+      handling success and failure. Data flows (mapping data flows) are visual transformations that run on managed
+      Spark clusters: joins, aggregates, derived columns, conditional splits, surrogate keys and so on.
+      A data flow is executed by a Data Flow activity inside a pipeline.
+    tags: [control-flow, data-flow]
+
+  - id: adf-008
+    level: beginner
+    question: "Pipeline parameters vs variables vs global parameters."
+    answer: |
+      Parameters are read-only inputs set when the pipeline starts (@pipeline().parameters.name).
+      Variables are mutable values inside one run (@variables('name'), set with Set Variable or Append Variable).
+      Global parameters are factory-wide constants usable in any pipeline (@pipeline().globalParameters.name),
+      handy for environment values and overridable in CI/CD.
+      Caution: variables are pipeline-scoped, so setting one inside a parallel ForEach is not safe.
+    code: |
+      @pipeline().parameters.RunDate
+      @variables('FileCount')
+      @pipeline().globalParameters.Environment
+    lang: text
+    tags: [parameters, variables, expressions]
+
+  - id: adf-009
+    level: beginner
+    question: "Which expressions and system variables do you use most?"
+    answer: |
+      Expressions start with @ and use functions for strings, dates, logic and collections.
+      Use @{...} to interpolate inside strings. Activity outputs are read with activity('Name').output.
+    code: |
+      @utcnow()
+      @formatDateTime(utcnow(), 'yyyy-MM-dd')
+      @addDays(utcnow(), -1)
+      @concat('raw/orders/', formatDateTime(utcnow(), 'yyyy/MM/dd'))
+      @pipeline().RunId
+      @pipeline().Pipeline
+      @activity('LookupConfig').output.firstRow.TableName
+      @activity('LookupConfig').output.value
+      @item().TableName                 // inside ForEach
+      @if(equals(pipeline().parameters.Env, 'prod'), 'big', 'small')
+    lang: text
+    tags: [expressions]
+
+  - id: adf-010
+    level: beginner
+    question: "ADF vs SSIS vs Databricks vs Synapse pipelines vs Data Factory in Fabric?"
+    answer: |
+      ADF is a managed orchestration and ELT service, strong in connectors and scheduling.
+      SSIS is on-premises ETL (it can run in ADF via the Azure-SSIS IR). Databricks is a Spark platform for heavy
+      transformations and ML, usually orchestrated by ADF or Workflows. Synapse pipelines are the same engine and
+      UI as ADF inside Synapse. Data Factory in Microsoft Fabric is the SaaS version inside Fabric: it uses
+      connections instead of linked services and datasets, Dataflow Gen2 (Power Query) instead of mapping data flows,
+      and Fabric capacity pricing. Features keep changing, so check current documentation.
+    tags: [comparison, fabric]
+
+  - id: adf-011
+    level: beginner
+    question: "How do you monitor pipelines and get alerts?"
+    answer: |
+      The Monitor tab shows pipeline, activity and trigger runs, durations, inputs, outputs and error messages, and lets
+      you rerun a pipeline or rerun from the failed activity. For alerts and history, enable diagnostic settings to send logs
+      to Log Analytics and create Azure Monitor alerts on failed runs, or call a Logic App or Teams webhook from a failure path.
+    tags: [monitoring, alerts]
+
+  - id: adf-012
+    level: beginner
+    question: "Debug runs vs triggered runs: what is the difference?"
+    answer: |
+      Debug runs execute the unpublished draft in the authoring UI (useful for testing and breakpoints), do not need a
+      trigger, and appear under debug runs. Triggered runs execute the published version and appear in the Monitor tab
+      history. Data flow debug needs a debug cluster session, which costs money while it is on, so turn it off
+      when you finish.
+    tags: [debugging, development]
+
+  # ---------- INTERMEDIATE ----------
+  - id: adf-013
+    level: intermediate
+    question: "How do you implement incremental load with a watermark in ADF?"
+    answer: |
+      Store the last loaded value in a control table. A Lookup reads the old watermark, another Lookup reads the current
+      maximum from the source, a Copy activity pulls rows between the two, and a Stored Procedure updates the watermark
+      only after the copy succeeded, so a failed run can safely be re-run.
+    code: |
+      -- LookupOld
+      SELECT WatermarkValue FROM ctl.Watermark WHERE TableName = 'Orders';
+      -- LookupNew
+      SELECT MAX(LastModifiedDate) AS NewWatermarkValue FROM dbo.Orders;
+      -- Copy source query
+      SELECT * FROM dbo.Orders
+      WHERE LastModifiedDate >  '@{activity('LookupOld').output.firstRow.WatermarkValue}'
+        AND LastModifiedDate <= '@{activity('LookupNew').output.firstRow.NewWatermarkValue}';
+      -- Stored procedure after success
+      UPDATE ctl.Watermark
+      SET WatermarkValue = '@{activity('LookupNew').output.firstRow.NewWatermarkValue}'
+      WHERE TableName = 'Orders';
+    lang: sql
+    tags: [incremental-load, watermark]
+
+  - id: adf-014
+    level: intermediate
+    question: "How would you load 50+ tables using a metadata-driven pipeline?"
+    answer: |
+      Keep a control table with one row per table (source schema and name, sink path, incremental column, active flag).
+      A Lookup reads the active rows, a ForEach iterates over them, and inside it a single parameterised Copy activity
+      uses dynamic datasets and a query built from item(). New tables are onboarded by inserting a row,
+      with no new pipeline. Use Execute Pipeline for per-table logic, because ForEach cannot be nested directly.
+    code: |
+      -- Control table
+      CREATE TABLE ctl.IngestConfig (
+        SourceSchema varchar(50), TableName varchar(100), SinkFolder varchar(200),
+        IncrementalColumn varchar(100) NULL, LastWatermark varchar(50) NULL, IsActive bit);
+
+      -- Lookup query
+      SELECT * FROM ctl.IngestConfig WHERE IsActive = 1;
+
+      -- ForEach items:  @activity('LookupConfig').output.value
+      -- Copy source:    @concat('SELECT * FROM ', item().SourceSchema, '.', item().TableName)
+      -- Sink folder:    @item().SinkFolder
+    lang: sql
+    tags: [metadata-driven, foreach, lookup]
+
+  - id: adf-015
+    level: intermediate
+    question: "ForEach: sequential vs parallel, batch count and the limits you should know."
+    answer: |
+      ForEach runs its inner activities per item, sequentially or in parallel (batchCount, default 20, maximum 50).
+      Do not set variables inside a parallel ForEach, because they are shared and race. ForEach cannot contain another
+      ForEach (use Execute Pipeline). Lookup returns at most 5,000 rows and about 4 MB, so for larger lists use a Copy
+      activity to a file or process in pages. These limits can change, so confirm in the current documentation.
+    code: |
+      Items:         @activity('LookupConfig').output.value
+      isSequential:  false
+      batchCount:    10
+    lang: text
+    tags: [foreach, limits]
+
+  - id: adf-016
+    level: intermediate
+    question: "How do you check that a file exists and is not empty before loading it?"
+    answer: |
+      Use Get Metadata on the file with the exists and size fields, then an If Condition. For files that
+      arrive later, use the Validation activity, which waits until a file or folder exists with a timeout and polling interval.
+    code: |
+      Get Metadata field list: exists, size, lastModified
+
+      If Condition expression:
+      @and(equals(activity('GetFileInfo').output.exists, true),
+           greater(activity('GetFileInfo').output.size, 0))
+    lang: text
+    tags: [get-metadata, validation, scenario]
+
+  - id: adf-017
+    level: intermediate
+    question: "Scenario: the pipeline runs at midnight but the source file only arrives at 2 AM. What do you do?"
+    answer: |
+      Best: use a storage event trigger so the pipeline starts when the file lands, ideally on a marker file (such as
+      _SUCCESS) so you never read a half-written file. If you must use a schedule, add a Validation activity that waits
+      for the file with a sensible timeout, or an Until loop with Get Metadata and Wait. Make the pipeline idempotent
+      and add an alert if the file never arrives.
+    code: |
+      Storage event trigger:  blobPathEndsWith = /_SUCCESS
+      Parameters from trigger: @triggerBody().folderPath
+    lang: text
+    tags: [triggers, scenario]
+
+  - id: adf-018
+    level: intermediate
+    question: "When do you use a tumbling window trigger instead of a schedule trigger?"
+    answer: |
+      When each run must process a specific time slice exactly once: backfilling history, reruns of a single window,
+      dependency between windows or between triggers, retries per window, and concurrency control (maxConcurrency).
+      The window boundaries are passed to the pipeline so queries filter on the exact slice.
+    code: |
+      Trigger parameter mapping:
+        windowStart = @trigger().outputs.windowStartTime
+        windowEnd   = @trigger().outputs.windowEndTime
+
+      Copy source query:
+      SELECT * FROM dbo.Orders
+      WHERE OrderDate >= '@{formatDateTime(pipeline().parameters.windowStart,'yyyy-MM-dd HH:mm:ss')}'
+        AND OrderDate <  '@{formatDateTime(pipeline().parameters.windowEnd,'yyyy-MM-dd HH:mm:ss')}'
+    lang: text
+    tags: [triggers, tumbling-window, backfill]
+
+  - id: adf-019
+    level: intermediate
+    question: "How do you parameterise datasets and linked services to reuse them across tables and environments?"
+    answer: |
+      Add parameters to datasets (schema, table, folder, file name) and to linked services (server, database), and pass
+      values from the pipeline. For environments (dev, test, prod), use global parameters and override
+      linked service values and Key Vault URLs in the CI/CD parameter file instead of editing the factory by hand.
+    code: |
+      Dataset parameters:        schema, table
+      Dataset table setting:     schema = @dataset().schema,  table = @dataset().table
+      Linked service parameter:  dbName -> @{linkedService().dbName}
+      Pipeline passes:           schema = @item().SourceSchema, table = @item().TableName
+    lang: text
+    tags: [parameters, reuse, ci-cd]
+
+  - id: adf-020
+    level: intermediate
+    question: "How do you handle failures: retries, timeouts, dependency conditions and a try-catch pattern?"
+    answer: |
+      Set retry count, retry interval and timeout in each activity's policy (reduce the long default timeout).
+      Connect activities with dependency conditions: Succeeded, Failed, Skipped or Completed.
+      For a try-catch pattern, run cleanup or logging on the Failed path. If a failure path handles the error,
+      the pipeline can still report success, so end the failure path with a Fail activity (custom message) to
+      surface the failure in monitoring.
+    code: |
+      "policy": {
+        "timeout": "0.02:00:00",
+        "retry": 2,
+        "retryIntervalInSeconds": 120,
+        "secureOutput": false,
+        "secureInput": false
+      }
+    lang: json
+    tags: [error-handling, retry]
+
+  - id: adf-021
+    level: intermediate
+    question: "How do you build a pipeline logging and audit framework?"
+    answer: |
+      Write a row at start, success and failure into an audit table using a Stored Procedure or Script activity.
+      Log run id, pipeline name, parameters, row counts (copy output rowsCopied) and the error message on failure.
+      This gives business-friendly reporting and easy restart decisions, in addition to Log Analytics.
+    code: |
+      CREATE TABLE ctl.PipelineLog (
+        RunId varchar(50), PipelineName varchar(200), Status varchar(20),
+        RowsCopied bigint NULL, ErrorMessage nvarchar(max) NULL, LoggedAt datetime2 DEFAULT SYSUTCDATETIME());
+
+      -- Success path parameters
+      EXEC ctl.usp_Log @RunId='@{pipeline().RunId}', @Pipeline='@{pipeline().Pipeline}',
+                       @Status='Succeeded', @Rows=@{activity('CopyOrders').output.rowsCopied};
+
+      -- Failure path parameters
+      EXEC ctl.usp_Log @RunId='@{pipeline().RunId}', @Pipeline='@{pipeline().Pipeline}',
+                       @Status='Failed', @Error='@{activity('CopyOrders').error.message}';
+    lang: sql
+    tags: [logging, audit, error-handling]
+
+  - id: adf-022
+    level: intermediate
+    question: "What are mapping data flows and which transformations do you use most?"
+    answer: |
+      Mapping data flows are visual, code-free transformations executed on Spark clusters that ADF manages.
+      Common transformations: Source, Sink, Select, Derived Column, Filter, Join, Lookup, Exists, Aggregate,
+      Conditional Split, Union, Pivot and Unpivot, Window, Surrogate Key, Alter Row (for upserts and deletes) and Flatten.
+      You choose the compute type and core count on the integration runtime, and can set a time-to-live to reuse a warm cluster.
+      Heavy or complex logic is often better in Databricks.
+    tags: [data-flow, transformations]
+
+  - id: adf-023
+    level: intermediate
+    question: "How do you handle schema drift in ADF?"
+    answer: |
+      In mapping data flows, enable Allow schema drift on source and sink and use column patterns and rule-based mapping so
+      new columns flow through without redefining the schema. In the Copy activity, use auto mapping or dynamic mapping from
+      metadata, or land the data as Parquet or JSON and let downstream tools (Databricks Auto Loader) evolve the schema.
+      Add validation so unexpected changes raise an alert instead of silently corrupting data.
+    code: |
+      Derived column pattern:
+        match:  type == 'string'
+        name:   $$
+        value:  trim($$)
+
+      Optional column access:  byName('PromoCode')
+    lang: text
+    tags: [schema-drift, data-flow]
+
+  - id: adf-024
+    level: intermediate
+    question: "How do you implement SCD Type 2 with ADF?"
+    answer: |
+      Two common options. A mapping data flow compares incoming rows with the dimension (Exists or Lookup plus a hash),
+      then Alter Row marks inserts and updates. Or land the data in a staging table and run set-based SQL in a Stored
+      Procedure or Script activity, which is often simpler and faster for large dimensions.
+    code: |
+      -- Step 1: expire changed rows
+      UPDATE t SET t.IsCurrent = 0, t.EndDate = SYSUTCDATETIME()
+      FROM dbo.DimCustomer t
+      JOIN stg.Customer s ON t.CustomerId = s.CustomerId
+      WHERE t.IsCurrent = 1 AND t.RowHash <> s.RowHash;
+
+      -- Step 2: insert new and changed customers
+      INSERT INTO dbo.DimCustomer (CustomerId, Name, City, RowHash, StartDate, EndDate, IsCurrent)
+      SELECT s.CustomerId, s.Name, s.City, s.RowHash, SYSUTCDATETIME(), NULL, 1
+      FROM stg.Customer s
+      LEFT JOIN dbo.DimCustomer t ON t.CustomerId = s.CustomerId AND t.IsCurrent = 1
+      WHERE t.CustomerId IS NULL;
+    lang: sql
+    tags: [scd2, dimensional-modelling]
+
+  - id: adf-025
+    level: intermediate
+    question: "How do you tune Copy activity performance?"
+    answer: |
+      Raise DIUs (Azure IR) or add self-hosted IR nodes, increase parallelCopies, and partition the source read
+      (physical partitions or dynamic range on a numeric or date column). Prefer columnar formats like Parquet,
+      combine or avoid many tiny files, use compression, and for Synapse loads use staging with COPY or PolyBase.
+      Check the activity run details to find the bottleneck (source read, transfer or sink write).
+    code: |
+      {
+        "source": {
+          "type": "AzureSqlSource",
+          "partitionOption": "DynamicRange",
+          "partitionSettings": {
+            "partitionColumnName": "OrderId",
+            "partitionLowerBound": "1",
+            "partitionUpperBound": "10000000"
+          }
+        },
+        "sink": {"type": "ParquetSink"},
+        "parallelCopies": 8,
+        "dataIntegrationUnits": 16
+      }
+    lang: json
+    tags: [copy-activity, performance]

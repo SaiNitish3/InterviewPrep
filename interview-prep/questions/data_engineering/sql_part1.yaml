@@ -1,0 +1,317 @@
+topic: SQL
+questions:
+  # ---------- BEGINNER ----------
+  - id: sql-001
+    level: beginner
+    question: "DELETE vs TRUNCATE vs DROP?"
+    answer: |
+      DELETE removes rows one by one (supports WHERE, fires triggers, fully logged, can be rolled back).
+      TRUNCATE removes all rows quickly with minimal logging, no WHERE, and resets identity counters.
+      DROP removes the table itself (structure, data, indexes).
+      Rollback support for TRUNCATE depends on the database (works inside a transaction in SQL Server and
+      PostgreSQL, not in Oracle or MySQL).
+    code: |
+      DELETE FROM orders WHERE order_date < '2025-01-01';
+      TRUNCATE TABLE staging_orders;
+      DROP TABLE staging_orders;
+    tags: [ddl, dml]
+
+  - id: sql-002
+    level: beginner
+    question: "Explain INNER, LEFT, RIGHT and FULL OUTER joins with an example."
+    answer: |
+      INNER: only matching rows. LEFT: all left rows plus matches (NULL when none).
+      RIGHT: the mirror of LEFT. FULL: all rows from both sides.
+    code: |
+      -- A: id = 1,2,3    B: id = 2,3,4
+      SELECT a.id AS a_id, b.id AS b_id FROM A a INNER JOIN B b ON a.id = b.id;      -- (2,2) (3,3)
+      SELECT a.id AS a_id, b.id AS b_id FROM A a LEFT  JOIN B b ON a.id = b.id;      -- (1,NULL) (2,2) (3,3)
+      SELECT a.id AS a_id, b.id AS b_id FROM A a FULL  JOIN B b ON a.id = b.id;      -- (1,NULL) (2,2) (3,3) (NULL,4)
+    tags: [joins]
+
+  - id: sql-003
+    level: beginner
+    question: "Primary key vs unique key vs foreign key?"
+    answer: |
+      Primary key: uniquely identifies a row, not null, one per table.
+      Unique key: enforces uniqueness, a table can have many; NULL handling varies by database.
+      Foreign key: a column that references a key in another table and enforces referential integrity.
+    code: |
+      CREATE TABLE orders (
+        order_id    INT PRIMARY KEY,
+        email       VARCHAR(100) UNIQUE,
+        customer_id INT REFERENCES customers(customer_id)
+      );
+    tags: [constraints, keys]
+
+  - id: sql-004
+    level: beginner
+    question: "UNION vs UNION ALL?"
+    answer: |
+      UNION removes duplicates (extra sort or hash work). UNION ALL keeps everything and is faster.
+      Prefer UNION ALL unless you truly need de-duplication.
+    code: |
+      SELECT city FROM customers
+      UNION ALL
+      SELECT city FROM suppliers;
+    tags: [set-operators]
+
+  - id: sql-005
+    level: beginner
+    question: "How does SQL handle NULLs? What are COALESCE and NULLIF?"
+    answer: |
+      NULL means unknown, so NULL = NULL is not true. Use IS NULL / IS NOT NULL.
+      Aggregates ignore NULLs, and COUNT(*) counts rows while COUNT(col) counts non-NULL values.
+      COALESCE returns the first non-NULL argument. NULLIF returns NULL when both arguments are equal
+      (handy to avoid divide-by-zero).
+    code: |
+      SELECT COALESCE(phone, email, 'n/a') AS contact FROM customers;
+      SELECT revenue / NULLIF(units, 0) AS price_per_unit FROM sales;
+    tags: [null]
+
+  - id: sql-006
+    level: beginner
+    question: "How do you find duplicate records in a table?"
+    answer: |
+      Group by the columns that define a duplicate and keep groups with count above 1.
+    code: |
+      SELECT email, COUNT(*) AS cnt
+      FROM users
+      GROUP BY email
+      HAVING COUNT(*) > 1;
+    tags: [duplicates, group-by]
+
+  # ---------- INTERMEDIATE ----------
+  - id: sql-007
+    level: intermediate
+    question: "Find the second highest salary (and the Nth highest)."
+    answer: |
+      Use DENSE_RANK so ties don't skip ranks. Change the 2 for the Nth highest.
+      Add PARTITION BY dept for a per-department answer.
+    code: |
+      SELECT DISTINCT salary
+      FROM (SELECT salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS r FROM emp) x
+      WHERE r = 2;
+
+      -- without window functions
+      SELECT MAX(salary) FROM emp WHERE salary < (SELECT MAX(salary) FROM emp);
+    tags: [window-functions, classic]
+
+  - id: sql-008
+    level: intermediate
+    question: "Get the top 3 highest-paid employees in each department."
+    answer: |
+      Number rows per department with ROW_NUMBER (or DENSE_RANK if ties should all be included),
+      then filter in an outer query.
+    code: |
+      SELECT *
+      FROM (
+        SELECT e.*, ROW_NUMBER() OVER (PARTITION BY dept_id ORDER BY salary DESC) AS rn
+        FROM emp e
+      ) t
+      WHERE rn <= 3;
+    tags: [window-functions, top-n]
+
+  - id: sql-009
+    level: intermediate
+    question: "CTE vs subquery vs temp table: when do you use each?"
+    answer: |
+      Subquery: simple, one-off logic inline.
+      CTE: improves readability, can be referenced multiple times in one statement, supports recursion.
+      Its results are not necessarily materialised.
+      Temp table: physically stored, can be indexed, and lives across multiple statements.
+      Best for large intermediate results reused several times.
+    code: |
+      WITH monthly AS (
+        SELECT customer_id, SUM(amount) AS total FROM orders GROUP BY customer_id
+      )
+      SELECT * FROM monthly WHERE total > 1000;
+    tags: [cte, performance]
+
+  - id: sql-010
+    level: intermediate
+    question: "Delete duplicate rows but keep one."
+    answer: |
+      Number the rows within each duplicate group and delete all but the first.
+    code: |
+      -- SQL Server (can delete through a CTE)
+      WITH d AS (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn FROM users
+      )
+      DELETE FROM d WHERE rn > 1;
+
+      -- PostgreSQL and others
+      DELETE FROM users WHERE id IN (
+        SELECT id FROM (
+          SELECT id, ROW_NUMBER() OVER (PARTITION BY email ORDER BY id) AS rn FROM users
+        ) t WHERE rn > 1
+      );
+    tags: [duplicates, window-functions]
+
+  - id: sql-011
+    level: intermediate
+    question: "Calculate a running total and a 7-day moving average."
+    answer: |
+      Use an aggregate window function with an explicit frame.
+      Note that with ORDER BY alone the default frame is RANGE, which treats tied values as peers
+      and can give surprising totals. Specify ROWS to be safe.
+    code: |
+      SELECT order_date, amount,
+             SUM(amount) OVER (ORDER BY order_date
+                               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_total,
+             AVG(amount) OVER (ORDER BY order_date
+                               ROWS BETWEEN 6 PRECEDING AND CURRENT ROW)         AS moving_avg_7
+      FROM daily_sales;
+    tags: [window-functions, frames]
+
+  - id: sql-012
+    level: intermediate
+    question: "Month-over-month growth using LAG."
+    answer: |
+      LAG reads a value from a previous row in the window. LEAD reads from a following row.
+    code: |
+      SELECT month, revenue,
+             LAG(revenue) OVER (ORDER BY month) AS prev_revenue,
+             ROUND(100.0 * (revenue - LAG(revenue) OVER (ORDER BY month))
+                   / NULLIF(LAG(revenue) OVER (ORDER BY month), 0), 2) AS mom_pct
+      FROM monthly_revenue;
+    tags: [window-functions, lag-lead]
+
+  - id: sql-013
+    level: intermediate
+    question: "Clustered vs non-clustered index?"
+    answer: |
+      Clustered: defines the physical order of the table rows, so only one per table.
+      The leaf level is the data itself.
+      Non-clustered: a separate structure holding the key plus a pointer to the row, and a table can have many.
+      Covering indexes (INCLUDE columns) avoid extra lookups.
+    code: |
+      CREATE CLUSTERED INDEX ix_orders_id ON orders(order_id);
+      CREATE NONCLUSTERED INDEX ix_orders_cust ON orders(customer_id) INCLUDE (order_date, amount);
+    tags: [index, performance]
+
+  - id: sql-014
+    level: intermediate
+    question: "EXISTS vs IN, and why does NOT IN sometimes return nothing?"
+    answer: |
+      EXISTS stops at the first match and works well with correlated subqueries.
+      IN compares against a list, and modern optimisers often treat the two similarly.
+      The trap: if the subquery returns any NULL, NOT IN returns no rows (the comparison becomes unknown).
+      Prefer NOT EXISTS.
+    code: |
+      -- safe
+      SELECT c.* FROM customers c
+      WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id);
+
+      -- risky if orders.customer_id contains NULL
+      SELECT c.* FROM customers c
+      WHERE c.customer_id NOT IN (SELECT customer_id FROM orders);
+    tags: [subquery, null, gotcha]
+
+  # ---------- ADVANCED ----------
+  - id: sql-015
+    level: advanced
+    question: "Gaps and islands: find users with 3 or more consecutive login days."
+    answer: |
+      Subtract the row number from the date. Consecutive dates give the same result,
+      which identifies each island. Group on that value.
+    code: |
+      -- T-SQL. In Spark SQL use date_sub(login_date, rn)
+      WITH d AS (SELECT DISTINCT user_id, login_date FROM logins),
+      g AS (
+        SELECT user_id, login_date,
+               DATEADD(day, -ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY login_date), login_date) AS grp
+        FROM d
+      )
+      SELECT user_id, MIN(login_date) AS streak_start, MAX(login_date) AS streak_end, COUNT(*) AS days
+      FROM g
+      GROUP BY user_id, grp
+      HAVING COUNT(*) >= 3;
+    tags: [window-functions, gaps-islands]
+
+  - id: sql-016
+    level: advanced
+    question: "A query is slow. How do you troubleshoot and optimise it?"
+    answer: |
+      1) Read the execution plan (scans vs seeks, row estimate vs actual, spills, key lookups).
+      2) Make predicates sargable (no functions on indexed columns).
+      3) Add or fix indexes, and update statistics.
+      4) Select only needed columns, and filter early.
+      5) Check for implicit type conversions and row-by-row correlated subqueries.
+      6) Consider partitioning or pre-aggregation for very large tables.
+    code: |
+      -- non-sargable: index on order_date cannot be used
+      SELECT * FROM orders WHERE YEAR(order_date) = 2026;
+
+      -- sargable
+      SELECT * FROM orders
+      WHERE order_date >= '2026-01-01' AND order_date < '2027-01-01';
+    tags: [performance, execution-plan]
+
+  - id: sql-017
+    level: advanced
+    question: "Pivot rows to columns using conditional aggregation."
+    answer: |
+      CASE inside an aggregate works in every database and is more portable than PIVOT syntax.
+    code: |
+      SELECT product,
+             SUM(CASE WHEN quarter = 'Q1' THEN revenue END) AS q1,
+             SUM(CASE WHEN quarter = 'Q2' THEN revenue END) AS q2,
+             SUM(CASE WHEN quarter = 'Q3' THEN revenue END) AS q3,
+             SUM(CASE WHEN quarter = 'Q4' THEN revenue END) AS q4
+      FROM sales
+      GROUP BY product;
+    tags: [pivot, case]
+
+  - id: sql-018
+    level: advanced
+    question: "Use a recursive CTE to list an employee hierarchy."
+    answer: |
+      An anchor query returns the root rows, and a recursive member joins back to the CTE until no rows are added.
+      PostgreSQL and MySQL need the RECURSIVE keyword. Guard against cycles with a depth limit.
+    code: |
+      WITH org AS (
+        SELECT emp_id, name, manager_id, 1 AS lvl
+        FROM emp WHERE manager_id IS NULL
+        UNION ALL
+        SELECT e.emp_id, e.name, e.manager_id, o.lvl + 1
+        FROM emp e JOIN org o ON e.manager_id = o.emp_id
+      )
+      SELECT * FROM org ORDER BY lvl;
+    tags: [cte, recursion, hierarchy]
+
+  - id: sql-019
+    level: advanced
+    question: "Write an upsert with MERGE."
+    answer: |
+      MERGE compares source and target and runs insert, update or delete in one statement.
+      Syntax differs slightly: SQL Server uses WHEN NOT MATCHED BY TARGET, while Delta and Snowflake
+      use WHEN NOT MATCHED. In SQL Server, terminate with a semicolon and make sure the source has
+      unique join keys, or you will get errors or wrong results.
+    code: |
+      MERGE INTO dim_customer AS t
+      USING stg_customer AS s
+        ON t.customer_id = s.customer_id
+      WHEN MATCHED AND t.email <> s.email THEN
+        UPDATE SET t.email = s.email
+      WHEN NOT MATCHED BY TARGET THEN
+        INSERT (customer_id, email) VALUES (s.customer_id, s.email);
+    tags: [merge, upsert, etl]
+
+  - id: sql-020
+    level: advanced
+    question: "Explain transaction isolation levels and the anomalies they prevent."
+    answer: |
+      READ UNCOMMITTED allows dirty reads.
+      READ COMMITTED prevents dirty reads but allows non-repeatable reads (the default in most databases).
+      REPEATABLE READ prevents non-repeatable reads but may still allow phantom rows.
+      SERIALIZABLE prevents all three at the cost of concurrency.
+      Higher isolation means more locking or versioning, so more blocking and deadlock risk.
+    code: |
+      SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;
+      BEGIN TRANSACTION;
+        SELECT balance FROM accounts WHERE id = 1;   -- read once
+        -- another session updates and commits balance here
+        SELECT balance FROM accounts WHERE id = 1;   -- same value under REPEATABLE READ
+      COMMIT;
+    tags: [transactions, concurrency]

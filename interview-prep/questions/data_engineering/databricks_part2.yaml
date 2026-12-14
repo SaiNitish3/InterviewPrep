@@ -1,0 +1,550 @@
+topic: Databricks
+questions:
+  # ---------- INTERMEDIATE (continued) ----------
+  - id: dbx-026
+    level: intermediate
+    question: "Coding: implement a medallion pipeline (bronze, silver, gold) with Auto Loader."
+    answer: |
+      Bronze ingests raw data append-only with lineage columns. Silver cleans, deduplicates and upserts with MERGE
+      (here inside foreachBatch). Gold holds business aggregates. Using availableNow triggers makes each layer
+      incremental but cheap, and each stream has its own checkpoint.
+    code: |
+      from pyspark.sql import functions as F
+      from delta.tables import DeltaTable
+
+      landing = "/Volumes/main/raw/landing/orders/"
+      chk = "/Volumes/main/raw/checkpoints"
+
+      # Bronze: raw, append-only, with lineage columns
+      (spark.readStream.format("cloudFiles")
+            .option("cloudFiles.format", "json")
+            .option("cloudFiles.schemaLocation", f"{chk}/bronze_schema")
+            .load(landing)
+            .withColumn("_ingested_at", F.current_timestamp())
+            .withColumn("_source_file", F.col("_metadata.file_path"))
+            .writeStream.option("checkpointLocation", f"{chk}/bronze")
+            .trigger(availableNow=True)
+            .toTable("main.bronze.orders"))
+
+      # Silver: clean and upsert (main.silver.orders must already exist)
+      def upsert_silver(batch_df, batch_id):
+          clean = (batch_df.filter("order_id IS NOT NULL AND amount > 0")
+                           .dropDuplicates(["order_id"]))
+          (DeltaTable.forName(spark, "main.silver.orders").alias("t")
+              .merge(clean.alias("s"), "t.order_id = s.order_id")
+              .whenMatchedUpdateAll().whenNotMatchedInsertAll().execute())
+
+      (spark.readStream.table("main.bronze.orders")
+            .writeStream.foreachBatch(upsert_silver)
+            .option("checkpointLocation", f"{chk}/silver")
+            .trigger(availableNow=True).start())
+
+      # Gold: business aggregate
+      (spark.table("main.silver.orders")
+            .groupBy("order_date").agg(F.sum("amount").alias("revenue"))
+            .write.mode("overwrite").saveAsTable("main.gold.daily_revenue"))
+    tags: [coding, medallion, auto-loader]
+
+  - id: dbx-027
+    level: intermediate
+    question: "What is Photon and when does it help?"
+    answer: |
+      Photon is Databricks' native vectorised query engine written in C++. It accelerates SQL and DataFrame
+      operations (scans, joins, aggregations, Delta writes) with no code changes and is selected through the
+      cluster runtime or warehouse type. It costs more DBUs per hour, so it pays off when jobs are shorter
+      by more than the price difference. It does not speed up Python UDFs or other work outside Spark's engine.
+    tags: [photon, performance]
+
+  - id: dbx-028
+    level: intermediate
+    question: "Databricks SQL: how do warehouses work and how do BI tools connect?"
+    answer: |
+      A SQL warehouse is managed compute for SQL queries, in classic, pro or serverless flavours, with T-shirt sizes,
+      auto-stop and scaling out for concurrency. BI tools such as Power BI and Tableau connect through
+      JDBC/ODBC or native connectors, using the warehouse's server hostname and HTTP path. Query history, dashboards
+      and alerts are built in. Size the warehouse for query complexity and scale clusters for concurrency.
+    code: |
+      from databricks import sql      # pip install databricks-sql-connector
+
+      with sql.connect(server_hostname="adb-1111111111111111.1.azuredatabricks.net",
+                       http_path="/sql/1.0/warehouses/abcdef1234567890",
+                       access_token=dbutils.secrets.get("kv-scope", "dbx-token")) as conn:
+          with conn.cursor() as cur:
+              cur.execute("SELECT order_date, SUM(amount) FROM main.silver.orders GROUP BY order_date")
+              print(cur.fetchall()[:5])
+    tags: [sql-warehouse, bi, power-bi]
+
+  - id: dbx-029
+    level: intermediate
+    question: "How do you hide sensitive columns and restrict rows in Unity Catalog?"
+    answer: |
+      Use column masks (a function applied to a column) and row filters (a function returning true for visible rows)
+      attached to a table. Inside the function, check group membership with is_account_group_member.
+      This keeps one copy of the data while different users see different results.
+    code: |
+      CREATE FUNCTION prod.security.mask_email(email STRING)
+        RETURNS STRING
+        RETURN CASE WHEN is_account_group_member('pii_readers') THEN email ELSE '***' END;
+
+      ALTER TABLE prod.sales.customers ALTER COLUMN email SET MASK prod.security.mask_email;
+
+      CREATE FUNCTION prod.security.region_filter(region STRING)
+        RETURNS BOOLEAN
+        RETURN is_account_group_member('admins') OR region = 'IN';
+
+      ALTER TABLE prod.sales.orders SET ROW FILTER prod.security.region_filter ON (region);
+    lang: sql
+    tags: [unity-catalog, security, pii]
+
+  - id: dbx-030
+    level: intermediate
+    question: "How do you run a Databricks notebook from Azure Data Factory, pass parameters and read the result?"
+    answer: |
+      Use the Databricks Notebook activity with a Databricks linked service (authenticate with a managed identity,
+      service principal or a token stored in Key Vault). Base parameters arrive in notebook widgets. The notebook
+      returns a string with dbutils.notebook.exit, which ADF reads from the activity output
+      (@activity('RunNb').output.runOutput). Use a job cluster in the linked service for cost control.
+    code: |
+      import json
+
+      dbutils.widgets.text("run_date", "")
+      run_date = dbutils.widgets.get("run_date")
+
+      rows = spark.table("main.silver.orders").filter(f"order_date = '{run_date}'").count()
+
+      # ADF expression afterwards: @json(activity('RunNb').output.runOutput).rows
+      dbutils.notebook.exit(json.dumps({"rows": rows, "run_date": run_date}))
+    tags: [adf, integration, orchestration]
+
+  - id: dbx-031
+    level: intermediate
+    question: "Libraries and init scripts: how do you manage dependencies on Databricks?"
+    answer: |
+      Cluster libraries (PyPI, wheels, Maven) are installed for every notebook on that cluster. Notebook-scoped
+      libraries use %pip install and affect only that notebook session. Init scripts run shell commands at cluster
+      startup, for OS-level setup. Pin versions for reproducibility, package shared code as a wheel, and note that
+      shared Unity Catalog compute may require libraries and scripts to be allow-listed.
+    code: |
+      # In a notebook cell (magic at the top of the cell):
+      #   %pip install pandas==2.2.2 great-expectations==0.18.19
+      # After installing, restart Python so the new versions load:
+      dbutils.library.restartPython()
+    tags: [libraries, clusters]
+
+  - id: dbx-032
+    level: intermediate
+    question: "A job failed. How do you investigate it?"
+    answer: |
+      Open the job run and read the failing task's error and output. Then check the cluster's driver logs and
+      cluster events (termination reasons such as spot loss, quota or init script failures), and the Spark UI for the
+      failing stage (skew, spill, OOM). Typical causes: out of memory, a missing permission in Unity Catalog,
+      a library conflict, a schema change upstream, or a missing parameter. After fixing, use repair run
+      so only failed tasks re-run.
+    code: |
+      # Terminal (Databricks CLI):
+      #   databricks jobs get-run 123456789
+      #   databricks jobs get-run-output 123456789
+    lang: bash
+    tags: [troubleshooting, workflows]
+
+  # ---------- ADVANCED ----------
+  - id: dbx-033
+    level: advanced
+    question: "How do you tune Delta table performance on Databricks?"
+    answer: |
+      Keep files at a healthy size with OPTIMIZE and optimised writes plus auto compaction. Cluster data on
+      commonly filtered columns with liquid clustering (on supported runtimes) or Z-ORDER, instead of
+      over-partitioning. Keep statistics current, VACUUM old files, and use Photon and the disk cache for
+      read-heavy workloads. Partition only large tables on low-cardinality columns such as date.
+    code: |
+      OPTIMIZE main.silver.orders ZORDER BY (customer_id);
+
+      ALTER TABLE main.silver.orders CLUSTER BY (customer_id, order_date);     -- liquid clustering (supported runtimes)
+
+      ALTER TABLE main.silver.orders SET TBLPROPERTIES (
+        delta.autoOptimize.optimizeWrite = true,
+        delta.autoOptimize.autoCompact = true);
+
+      ANALYZE TABLE main.silver.orders COMPUTE STATISTICS FOR ALL COLUMNS;
+      VACUUM main.silver.orders RETAIN 168 HOURS;
+    lang: sql
+    tags: [performance, delta, optimisation]
+
+  - id: dbx-034
+    level: advanced
+    question: "Disk cache vs Spark cache: what is the difference?"
+    answer: |
+      The Spark cache (cache or persist) keeps DataFrame partitions in executor memory (and disk) and is tied to a
+      query and a session. The Databricks disk cache stores copies of remote Parquet or Delta files on the workers'
+      local SSDs, accelerates repeated reads automatically for any query touching those files, and does not use
+      executor memory. It works best on instance types with local SSD storage.
+    code: |
+      spark.conf.set("spark.databricks.io.cache.enabled", "true")
+
+      # Pre-warm the disk cache for a hot slice of data
+      spark.sql("CACHE SELECT * FROM main.silver.orders WHERE order_date >= '2026-12-01'")
+    tags: [cache, performance]
+
+  - id: dbx-035
+    level: advanced
+    question: "How do you choose instance types and autoscaling settings?"
+    answer: |
+      Memory-optimised nodes suit joins, wide shuffles and caching. Compute-optimised nodes suit CPU-bound
+      transformations. Storage-optimised nodes (local NVMe) help disk cache and shuffle-heavy work.
+      GPUs are for ML. Autoscaling suits batch jobs with variable load, but is a poor fit for steady streaming where
+      scale-up and scale-down add instability. Set a minimum that avoids slow ramp-up, and cap the maximum for cost.
+      Enforce choices with cluster policies.
+    code: |
+      {
+        "node_type_id": {"type": "allowlist", "values": ["Standard_DS3_v2", "Standard_E8ds_v5"]},
+        "autotermination_minutes": {"type": "fixed", "value": 30},
+        "autoscale.max_workers": {"type": "range", "maxValue": 10}
+      }
+    lang: json
+    tags: [clusters, cost, policies]
+
+  - id: dbx-036
+    level: advanced
+    question: "How do you run Auto Loader as scheduled incremental batch, and control throughput?"
+    answer: |
+      Use trigger(availableNow=True) so the stream processes everything new and then stops, and schedule it
+      with Workflows. The checkpoint remembers progress, so the next run only handles new files.
+      Control batch size with maxFilesPerTrigger or maxBytesPerTrigger. To reprocess, use a new checkpoint
+      (and usually a new target or a truncate), and consider cloudFiles.backfillInterval to catch files missed by
+      notifications.
+    code: |
+      df = (spark.readStream.format("cloudFiles")
+                 .option("cloudFiles.format", "json")
+                 .option("cloudFiles.schemaLocation", "/Volumes/main/raw/chk/orders_schema")
+                 .option("cloudFiles.maxFilesPerTrigger", 1000)
+                 .load("/Volumes/main/raw/landing/orders/"))
+
+      (df.writeStream
+         .option("checkpointLocation", "/Volumes/main/raw/chk/orders")
+         .trigger(availableNow=True)
+         .toTable("main.bronze.orders"))
+    tags: [auto-loader, streaming, cost]
+
+  - id: dbx-037
+    level: advanced
+    question: "How do you make jobs idempotent so retries never create duplicates?"
+    answer: |
+      Design every write so running it twice gives the same result: MERGE on a business key, replaceWhere for a
+      date partition, and parameterise runs by date. For streaming foreachBatch appends, Delta idempotent writes
+      (txnAppId and txnVersion) skip a batch that was already committed. Avoid side effects (emails, API calls)
+      before the final commit, and update watermarks last.
+    code: |
+      def write_batch(batch_df, batch_id):
+          (batch_df.write.format("delta")
+                   .mode("append")
+                   .option("txnAppId", "orders_stream")
+                   .option("txnVersion", batch_id)
+                   .saveAsTable("main.silver.orders"))
+
+      (spark.readStream.table("main.bronze.orders")
+            .writeStream.foreachBatch(write_batch)
+            .option("checkpointLocation", "/Volumes/main/raw/chk/silver_orders")
+            .start())
+    tags: [idempotency, reliability, streaming]
+
+  - id: dbx-038
+    level: advanced
+    question: "What are Delta Sharing and Lakehouse Federation?"
+    answer: |
+      Delta Sharing is an open protocol to share live data with other organisations or teams without copying it.
+      Recipients can be Databricks or other tools (pandas, Spark, Power BI).
+      Lakehouse Federation lets you query external databases (SQL Server, PostgreSQL, Snowflake and others) in place,
+      by creating a connection and a foreign catalog, with Unity Catalog governance on top.
+    code: |
+      CREATE SHARE sales_share;
+      ALTER SHARE sales_share ADD TABLE prod.sales.orders;
+      CREATE RECIPIENT partner_x;
+      GRANT SELECT ON SHARE sales_share TO RECIPIENT partner_x;
+
+      CREATE CONNECTION sqlserver_conn TYPE sqlserver
+        OPTIONS (host 'myserver.database.windows.net', port '1433',
+                 user secret('kv-scope', 'sql-user'), password secret('kv-scope', 'sql-password'));
+      CREATE FOREIGN CATALOG erp USING CONNECTION sqlserver_conn OPTIONS (database 'ERP');
+    lang: sql
+    tags: [delta-sharing, federation, unity-catalog]
+
+  - id: dbx-039
+    level: advanced
+    question: "How do you monitor usage, cost, access and lineage with system tables?"
+    answer: |
+      Unity Catalog system tables expose operational metadata as queryable tables: billing usage, audit logs,
+      table and column lineage and more. A metastore admin enables the system schemas first.
+      You can build cost dashboards, find unused tables and audit who accessed sensitive data.
+    code: |
+      SELECT usage_date, sku_name, SUM(usage_quantity) AS dbus
+      FROM system.billing.usage
+      WHERE usage_date >= date_sub(current_date(), 30)
+      GROUP BY usage_date, sku_name
+      ORDER BY usage_date;
+
+      SELECT source_table_full_name, target_table_full_name, event_time
+      FROM system.access.table_lineage
+      WHERE target_table_full_name = 'prod.sales.orders';
+    lang: sql
+    tags: [monitoring, governance, cost]
+
+  - id: dbx-040
+    level: advanced
+    question: "What are Databricks Asset Bundles and what does a minimal bundle look like?"
+    answer: |
+      Asset Bundles describe jobs, pipelines, clusters and notebooks as code in YAML (databricks.yml), with per-environment
+      targets. You validate, deploy and run them from the CLI or CI, giving repeatable deployments and
+      removing manual changes in the UI. Keep secrets out of the file and use workspace hosts or variables per target.
+    code: |
+      bundle:
+        name: orders_pipeline
+
+      targets:
+        dev:
+          mode: development
+          default: true
+          workspace:
+            host: https://adb-1111111111111111.1.azuredatabricks.net
+        prod:
+          mode: production
+          workspace:
+            host: https://adb-2222222222222222.2.azuredatabricks.net
+
+      resources:
+        jobs:
+          daily_orders:
+            name: daily_orders
+            job_clusters:
+              - job_cluster_key: main
+                new_cluster:
+                  spark_version: 15.4.x-scala2.12
+                  node_type_id: Standard_DS3_v2
+                  num_workers: 2
+            tasks:
+              - task_key: bronze
+                job_cluster_key: main
+                notebook_task:
+                  notebook_path: ./notebooks/bronze.py
+    lang: yaml
+    tags: [ci-cd, bundles, iac]
+
+  - id: dbx-041
+    level: advanced
+    question: "Coding: how do you unit test PySpark transformation code?"
+    answer: |
+      Keep transformations as pure functions that take and return DataFrames, separate from reading and writing.
+      Test them with pytest and a local SparkSession (or Databricks Connect against a cluster) using tiny
+      in-memory DataFrames, and run the tests in CI before deploying.
+    code: |
+      # transforms.py
+      from pyspark.sql import functions as F
+
+      def add_tax(df, rate=0.18):
+          return df.withColumn("amount_with_tax", F.round(F.col("amount") * (1 + rate), 2))
+
+      # test_transforms.py
+      import pytest
+      from pyspark.sql import SparkSession
+      from transforms import add_tax
+
+      @pytest.fixture(scope="session")
+      def spark():
+          return SparkSession.builder.master("local[2]").appName("tests").getOrCreate()
+
+      def test_add_tax(spark):
+          df = spark.createDataFrame([(1, 100.0)], ["id", "amount"])
+          assert add_tax(df).collect()[0]["amount_with_tax"] == 118.0
+    tags: [testing, coding, ci-cd]
+
+  - id: dbx-042
+    level: advanced
+    question: "Design an end-to-end data platform on Azure Databricks."
+    answer: |
+      Ingest from sources with ADF (self-hosted IR for on-premises), Event Hubs or APIs into an ADLS landing zone.
+      Auto Loader loads bronze Delta tables, notebooks or pipelines build silver (cleaned, deduplicated, conformed)
+      and gold (aggregates and star schema). Serve gold through SQL warehouses to Power BI.
+      Orchestrate with Workflows (or ADF), govern with Unity Catalog, test and deploy through Git and bundles,
+      enforce data quality with expectations, and monitor with system tables and alerts.
+    code: |
+      Sources (SQL Server, APIs, files, Event Hubs)
+          |  ADF / Event Hubs / Autoloader
+          v
+      ADLS landing  ->  BRONZE (raw Delta, append-only)
+                          |  clean, dedupe, MERGE
+                          v
+                        SILVER (conformed Delta)
+                          |  aggregate, model
+                          v
+                        GOLD (marts / star schema)
+                          |  SQL warehouse
+                          v
+                        Power BI / dashboards
+
+      Cross-cutting: Unity Catalog (governance), Workflows (orchestration), Asset Bundles (CI/CD),
+                     expectations (quality), system tables (cost and audit)
+    lang: text
+    tags: [design, architecture, scenario]
+
+  - id: dbx-043
+    level: advanced
+    question: "Coding: build an SCD Type 2 dimension from CDC data with declarative pipelines."
+    answer: |
+      The APPLY CHANGES API (newer documentation calls this AUTO CDC) handles ordering, deletes and history.
+      You give the key, a sequence column used to order changes, and stored_as_scd_type=2 to keep history
+      with start and end columns managed for you.
+    code: |
+      import dlt
+      from pyspark.sql import functions as F
+
+      dlt.create_streaming_table("dim_customer")
+
+      dlt.apply_changes(
+          target="dim_customer",
+          source="customers_cdc",
+          keys=["customer_id"],
+          sequence_by=F.col("updated_at"),
+          apply_as_deletes=F.expr("op = 'DELETE'"),
+          except_column_list=["op"],
+          stored_as_scd_type=2,
+      )
+    tags: [coding, scd2, dlt, cdc]
+
+  - id: dbx-044
+    level: advanced
+    question: "Give a checklist for Databricks cost optimisation."
+    answer: |
+      1) Use job clusters or serverless for scheduled work, and auto-terminate interactive clusters.
+      2) Right-size clusters from Spark UI metrics (CPU, memory, spill), not guesses.
+      3) Use spot instances with fallback where retries are acceptable.
+      4) Cluster policies and budgets to prevent oversized or forgotten clusters.
+      5) Reduce data scanned: partition pruning, clustering, compaction, column pruning.
+      6) Incremental processing (Auto Loader, availableNow) instead of full reloads.
+      7) Photon where it shortens runtime enough to pay off.
+      8) Track spend with system.billing.usage and tags per team or project.
+    tags: [cost, best-practices]
+
+  - id: dbx-045
+    level: advanced
+    question: "How do you secure an Azure Databricks workspace?"
+    answer: |
+      Network: VNet injection, secure cluster connectivity (no public IPs on workers), Private Link and IP access lists.
+      Identity: Microsoft Entra ID single sign-on with SCIM provisioning, groups for permissions, and service principals
+      with OAuth for automation instead of personal access tokens.
+      Data: Unity Catalog grants, row filters and column masks, storage credentials with managed identities,
+      secrets in Key Vault-backed scopes, and customer-managed keys when required.
+      Operations: audit logs through system tables, cluster policies, and restricted libraries and init scripts.
+    tags: [security, azure, governance]
+
+  - id: dbx-046
+    level: advanced
+    question: "Backup and disaster recovery on Databricks: time travel, clones and replication."
+    answer: |
+      Delta time travel and RESTORE recover from bad writes within the retention period (VACUUM limits how far back).
+      DEEP CLONE copies data and metadata for backups and cross-region copies, and SHALLOW CLONE creates cheap
+      test copies that reference the source files. For regional disasters, replicate storage (GRS or
+      object replication), keep code in Git, define workspaces and jobs as code (Terraform, bundles) so they can be
+      recreated, and agree RPO and RTO targets.
+    code: |
+      DESCRIBE HISTORY main.silver.orders;
+      RESTORE TABLE main.silver.orders TO VERSION AS OF 42;
+
+      CREATE TABLE backup.silver.orders_copy DEEP CLONE main.silver.orders;
+      CREATE TABLE dev.silver.orders_test SHALLOW CLONE main.silver.orders;
+    lang: sql
+    tags: [disaster-recovery, delta, clone]
+
+  - id: dbx-047
+    level: advanced
+    question: "Coding: validate rows and quarantine bad records instead of failing the job."
+    answer: |
+      Define rules as SQL expressions, evaluate each with coalesce(..., false) so null results count as failures,
+      split the data into good and bad, and record which rules failed on the bad rows. Write the bad rows to a
+      quarantine table for investigation.
+    code: |
+      from pyspark.sql import functions as F
+
+      rules = {
+          "valid_id": "order_id IS NOT NULL",
+          "valid_amount": "amount > 0",
+          "valid_date": "order_date <= current_date()",
+      }
+      checks = {name: F.coalesce(F.expr(rule), F.lit(False)) for name, rule in rules.items()}
+
+      all_ok = F.lit(True)
+      for c in checks.values():
+          all_ok = all_ok & c
+
+      failed = F.filter(F.array(*[F.when(~c, F.lit(n)) for n, c in checks.items()]),
+                        lambda x: x.isNotNull())
+
+      good = df.filter(all_ok)
+      bad = df.filter(~all_ok).withColumn("_failed_rules", failed)
+
+      good.write.mode("append").saveAsTable("main.silver.orders")
+      bad.write.mode("append").saveAsTable("main.quarantine.orders")
+    tags: [coding, data-quality, quarantine]
+
+  - id: dbx-048
+    level: advanced
+    question: "Which Databricks-specific Spark settings matter for Delta workloads?"
+    answer: |
+      Optimised writes and auto compaction reduce small files. Schema auto-merge allows controlled schema evolution.
+      Setting spark.sql.shuffle.partitions to auto lets Databricks pick the shuffle partition count.
+      The disk cache can be toggled. Some settings cannot be changed on serverless or standard-mode compute,
+      where the platform manages them for you.
+    code: |
+      spark.conf.set("spark.databricks.delta.optimizeWrite.enabled", "true")
+      spark.conf.set("spark.databricks.delta.autoCompact.enabled", "true")
+      spark.conf.set("spark.databricks.delta.schema.autoMerge.enabled", "true")
+      spark.conf.set("spark.sql.shuffle.partitions", "auto")
+    tags: [configuration, delta, performance]
+
+  - id: dbx-049
+    level: advanced
+    question: "Coding: stream from Azure Event Hubs into a bronze Delta table."
+    answer: |
+      Event Hubs exposes a Kafka-compatible endpoint on port 9093, so Spark's Kafka source works with SASL_SSL and the
+      connection string as the password. Keep the connection string in a secret scope. The JAAS class name prefix
+      (kafkashaded) depends on the runtime. Parse the binary value column and write with a checkpoint.
+    code: |
+      from pyspark.sql import functions as F
+
+      conn = dbutils.secrets.get("kv-scope", "eh-connection-string")
+      jaas = ('kafkashaded.org.apache.kafka.common.security.plain.PlainLoginModule required '
+              f'username="$ConnectionString" password="{conn}";')
+
+      raw = (spark.readStream.format("kafka")
+                  .option("kafka.bootstrap.servers", "mynamespace.servicebus.windows.net:9093")
+                  .option("subscribe", "orders")
+                  .option("kafka.security.protocol", "SASL_SSL")
+                  .option("kafka.sasl.mechanism", "PLAIN")
+                  .option("kafka.sasl.jaas.config", jaas)
+                  .option("startingOffsets", "earliest")
+                  .load())
+
+      bronze = raw.select(F.col("value").cast("string").alias("body"),
+                          "timestamp", "partition", "offset")
+
+      (bronze.writeStream
+             .option("checkpointLocation", "/Volumes/main/raw/chk/eh_orders")
+             .trigger(processingTime="1 minute")
+             .toTable("main.bronze.eh_orders"))
+    tags: [coding, streaming, event-hubs]
+
+  - id: dbx-050
+    level: advanced
+    question: "Scenario: a job that took 20 minutes now takes 3 hours. How do you diagnose it?"
+    answer: |
+      1) Compare the slow run with a good run in the job history: data volume, parameters, runtime version,
+         cluster size and node types.
+      2) Check cluster events for spot evictions, autoscaling issues or a changed instance type.
+      3) In the Spark UI find the stage that grew: skew (max vs median task), spill, shuffle size, or a changed join strategy.
+      4) Inspect the Delta tables: many small files, missing OPTIMIZE, stale statistics, or a much larger table.
+      5) Look for upstream changes: schema change, duplicated input, a new hot key.
+      6) Check for contention from other jobs on a shared cluster.
+      Fix the root cause (compaction, skew handling, right-sizing, pinned runtime) and add alerts on run duration.
+    code: |
+      DESCRIBE DETAIL main.silver.orders;     -- numFiles, sizeInBytes: sudden growth in files?
+      DESCRIBE HISTORY main.silver.orders;    -- operations and metrics for each commit
+    lang: sql
+    tags: [troubleshooting, scenario, performance]
