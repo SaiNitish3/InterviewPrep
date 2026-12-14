@@ -3,12 +3,14 @@ import html
 import os
 import random
 
+import requests
 import streamlit as st
 import yaml
 
 st.set_page_config(page_title="IT Interview Prep", page_icon="🎯", layout="wide")
 
 LEVELS = ["beginner", "intermediate", "advanced"]
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))   # folder that contains app.py
 LEVEL_ICON = {"beginner": "🟢", "intermediate": "🟡", "advanced": "🔴"}
 
 # display name -> folder under questions/. A role goes live automatically
@@ -92,16 +94,42 @@ def level_for(exp):
 
 @st.cache_data
 def load_bank():
-    """Reads questions/<role_folder>/<topic>.yaml and groups questions by role folder."""
+    """Finds question files and groups them by role folder. Returns (bank, warnings).
+
+    Normal layout: questions/<role_folder>/<topic>.yaml, searched from the app folder and the working
+    directory, so a project nested inside the repo still works. If nothing is found, falls back to any
+    YAML file that looks like a question file and returns a warning so the layout can be fixed.
+    """
+    roots = {os.path.realpath(BASE_DIR), os.path.realpath(os.getcwd())}
+    found, warnings = {}, []
+    for root in roots:
+        for ext in ("yaml", "yml"):
+            pattern = os.path.join(root, "**", "questions", "*", f"*.{ext}")
+            for path in glob.glob(pattern, recursive=True):
+                found[os.path.realpath(path)] = os.path.basename(os.path.dirname(path))
+    if not found:
+        for root in roots:
+            for ext in ("yaml", "yml"):
+                for path in glob.glob(os.path.join(root, "**", f"*.{ext}"), recursive=True):
+                    parent = os.path.basename(os.path.dirname(path))
+                    found[os.path.realpath(path)] = parent if parent in ROLES.values() else "data_engineering"
+        if found:
+            warnings.append("Question files were found outside questions/<role>/. "
+                            "Please move them to questions/data_engineering/.")
+
     bank = {}
-    for path in sorted(glob.glob("questions/*/*.yaml")):
-        slug = os.path.basename(os.path.dirname(path))
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+    for path, slug in sorted(found.items()):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = yaml.safe_load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict) or "questions" not in data:
+            continue
         for q in data["questions"]:
-            q.setdefault("topic", data["topic"])
+            q.setdefault("topic", data.get("topic", "General"))
             bank.setdefault(slug, []).append(q)
-    return bank
+    return bank, warnings
 
 
 def badge(level):
@@ -137,7 +165,29 @@ def show_answer(q):
         st.code(q["code"], language=code_lang(q))
 
 
-bank = load_bank()
+def log_visitor(profile):
+    """Save a signup row to Supabase. Silent no-op if secrets are missing or the call fails."""
+    try:
+        url = st.secrets["supabase"]["url"].rstrip("/")
+        key = st.secrets["supabase"]["key"]
+    except Exception:
+        return
+    try:
+        requests.post(
+            f"{url}/rest/v1/visitors",
+            headers={"apikey": key, "Authorization": f"Bearer {key}",
+                     "Content-Type": "application/json", "Prefer": "return=minimal"},
+            json={"name": profile["name"], "role": profile["role"],
+                  "experience_years": profile["exp"], "level": profile["level"]},
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+bank, load_warnings = load_bank()
+for _w in load_warnings:
+    st.warning(_w)
 ss = st.session_state
 ss.setdefault("profile", None)
 ss.setdefault("known", set())
@@ -171,12 +221,14 @@ def landing():
             available = ROLES[role] in bank
             if not available:
                 maintenance_box(role)
+            st.caption("By continuing, you agree that we save your name, role and experience to improve this platform.")
             go = st.button("Start practising 🚀", type="primary", disabled=not available, use_container_width=True)
             if go:
                 if not name.strip():
                     st.error("Please enter your name to continue.")
                 else:
                     ss.profile = {"name": name.strip(), "role": role, "exp": exp, "level": lvl}
+                    log_visitor(ss.profile)
                     ss.quiz_id = None
                     st.rerun()
 
@@ -189,7 +241,16 @@ def landing():
 
 
 if not bank:
-    st.error("No question files found. Expected questions/<role>/<topic>.yaml")
+    st.error("No question files found. Expected questions/<role>/<topic>.yaml next to app.py")
+    with st.expander("Debug info", expanded=True):
+        st.write("Working directory:", os.getcwd())
+        st.write("App folder:", BASE_DIR)
+        seen = set()
+        for root in {BASE_DIR, os.getcwd()}:
+            for dp, dn, fn in os.walk(root):
+                dn[:] = [d for d in dn if not d.startswith(".")]
+                seen.update(os.path.relpath(os.path.join(dp, f), root) for f in fn)
+        st.write("Files visible to the app:", sorted(seen)[:200])
     st.stop()
 
 if ss.profile is None:
